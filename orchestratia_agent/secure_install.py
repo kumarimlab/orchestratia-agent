@@ -10,8 +10,9 @@ the install. Steps, in order:
   group-writable /usr/local/bin, e.g. Debian's setgid staff, would otherwise leave grants broken and an old elevated
   rule live; the helper needs only the trees, which each step re-checks itself);
 - the access-grant helper and the elevated-grant policy (Task 4);
-- the scanner runner, launcher and timer (Task 3), last: it is optional, and its failure must not skip the grant
-  steps (ruling H2).
+- the scanner runner, launcher and timer (Task 3): it is optional, and its failure must not skip the grant
+  steps (ruling H2);
+- the needrestart drop-in, last: apt's needrestart must not restart the agent after a library upgrade.
 Steps marked `continue_on_error` report a failure and let the next step run; the run still fails at the end."""
 import contextlib
 import os
@@ -159,7 +160,42 @@ def grant_setup(daemon_user, ctx):
 
 grant_setup.continue_on_error = True
 
-DEFAULT_STEPS = [remove_legacy_grant_rules, secure_trees, secure_wrappers, grant_setup, refresh_scanner_pieces]
+NEEDRESTART_DIR = "/etc/needrestart"
+NEEDRESTART_CONF = """\
+# Written by `orchestratia-agent secure-install` (every `sudo orchestratia update` rewrites it).
+# Unattended upgrades must not restart the Orchestratia agent: each restart drops every terminal on this
+# server for a moment, and a run of upgrades restarts it again and again. The agent picks up new libraries
+# at its next `sudo orchestratia update` + restart, or at the next reboot.
+$nrconf{override_rc}->{qr(^orchestratia-agent)} = 0;
+"""
+
+
+def keep_needrestart_off(daemon_user, ctx, *, needrestart_dir=NEEDRESTART_DIR):
+    """Tell needrestart (Ubuntu/Debian; apt's hook restarts services after library upgrades) to leave the agent's
+    unit alone. Only where needrestart is installed; the drop-in is rewritten on every run, and a file or symlink
+    planted at its path is replaced, never written through."""
+    if not os.path.isdir(needrestart_dir):
+        return "needrestart: not installed"
+    conf_d = os.path.join(needrestart_dir, "conf.d")
+    os.makedirs(conf_d, mode=0o755, exist_ok=True)
+    target = os.path.join(conf_d, "orchestratia-agent.conf")
+    fd, tmp = tempfile.mkstemp(dir=conf_d, prefix=".orchestratia-agent.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(NEEDRESTART_CONF)
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, target)                    # rename(2): replaces a symlink itself, never its target
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
+    return f"needrestart: won't restart the agent after upgrades ({target})"
+
+
+keep_needrestart_off.continue_on_error = True
+
+DEFAULT_STEPS = [remove_legacy_grant_rules, secure_trees, secure_wrappers, grant_setup, refresh_scanner_pieces,
+                 keep_needrestart_off]
 
 
 def run(daemon_user, *, layout=None, euid=None, uids=(0,), steps=None, elevated=None, report=None):

@@ -14,7 +14,7 @@ import time
 RUNNER_DIR = "/opt/orchestratia/scanners/runner"
 # What `pack.sync_runner_files` copies into RUNNER_DIR (root-owned; the launcher runs from it).
 RUNNER_FILES = ("shim.py", "masking.py", "parsers.py", "code_agent.py", "catalog.py", "sandbox.py", "launch.py",
-                "gitleaks.toml")
+                "netpolicy.py", "gitleaks.toml")
 RUNNER_STAMP = RUNNER_DIR + "/RUNNER_SHA256"     # runner_hash of the copies, written at install
 OUT_OF_DATE = "the scanner runner is out of date — run: sudo orchestratia scanners install"
 STATE_ROOT = "/var/lib/private/orc-scan"
@@ -160,8 +160,21 @@ def support():
     return _python_ok(PYTHON)
 
 
-def argv(run_id, spec, python=PYTHON, shim=RUNNER_DIR + "/shim.py"):
+def argv(run_id, spec, python=PYTHON, shim=RUNNER_DIR + "/shim.py", allow=None):
+    """The systemd-run command for a run. A network spec (plan 2B) gets egress to exactly `allow` (one address,
+    already checked by netpolicy in the caller and the launcher): no PrivateNetwork, so also no AF_UNIX (host
+    abstract sockets would be reachable), /run still hidden, nothing may bind. Every other spec has no network."""
     name = unit_name(run_id)
+    if bool(getattr(spec, "network", False)) != bool(allow):
+        raise ValueError("a network scan needs exactly one address, and only a network scan takes one")
+    if allow:
+        net = [("RestrictAddressFamilies", "AF_INET AF_INET6"), ("TemporaryFileSystem", "/run:ro"),
+               ("SocketBindDeny", "any"), ("IPAddressDeny", "any"), ("IPAddressAllow", allow)]
+    else:
+        # AF_UNIX only. RestrictAddressFamilies=none is not accepted for transient units (systemd 255
+        # systemd-run: "Failed to set unit properties: Invalid argument"). With /run hidden and
+        # PrivateNetwork's own namespace for abstract sockets, there is nothing to connect to.
+        net = [("RestrictAddressFamilies", "AF_UNIX"), ("TemporaryFileSystem", "/run:ro"), ("PrivateNetwork", "yes")]
     props = [
         ("DynamicUser", "yes"), ("PrivateTmp", "yes"), ("StateDirectory", f"orc-scan/{run_id}"),
         ("ProtectSystem", "strict"), ("ProtectHome", "yes"), ("PrivateDevices", "yes"),
@@ -173,13 +186,10 @@ def argv(run_id, spec, python=PYTHON, shim=RUNNER_DIR + "/shim.py"):
         ("SystemCallArchitectures", "native"),
         ("SystemCallFilter", "@system-service"), ("SystemCallFilter", _IO_URING),
         ("SystemCallErrorNumber", "EPERM"),
-        # AF_UNIX only. RestrictAddressFamilies=none is not accepted for transient units (systemd 255
-        # systemd-run: "Failed to set unit properties: Invalid argument"). With /run hidden and
-        # PrivateNetwork's own namespace for abstract sockets, there is nothing to connect to.
-        ("RestrictAddressFamilies", "AF_UNIX"), ("TemporaryFileSystem", "/run:ro"),
+        *net,
         ("InaccessiblePaths", "-/etc/orchestratia"),
         ("MemoryMax", spec.memory_max), ("MemorySwapMax", "0"), ("CPUQuota", "200%"), ("TasksMax", "512"),
-        ("RuntimeMaxSec", str(spec.timeout_s)), ("PrivateNetwork", "yes"),
+        ("RuntimeMaxSec", str(spec.timeout_s)),
         ("Environment", f"HOME=/var/lib/orc-scan/{run_id} TMPDIR=/var/lib/orc-scan/{run_id}"),
     ]
     out = ["systemd-run", "--wait", "--pipe", "--collect", "--quiet", f"--unit={name}"]
@@ -188,13 +198,14 @@ def argv(run_id, spec, python=PYTHON, shim=RUNNER_DIR + "/shim.py"):
     return out + ["--", python, "-I", shim]
 
 
-def launch_argv(run_id, spec):
+def launch_argv(run_id, spec, allow=None):
     """What the runner executes for a run: systemd-run itself when the daemon is root, else the launcher through
-    sudo with only the run id and the scan id (the launcher builds the unit from its own root-owned copy)."""
+    sudo with only the run id, the scan id and — for a network scan — its one address (the launcher builds the
+    unit from its own root-owned copy and checks the address itself)."""
     if as_root():
-        return argv(run_id, spec)
+        return argv(run_id, spec, allow=allow)
     unit_name(run_id)                                  # raises ValueError on anything but a run id
-    return ["sudo", "-n", LAUNCHER, "run", run_id, spec.id]
+    return ["sudo", "-n", LAUNCHER, "run", run_id, spec.id] + ([allow] if allow else [])
 
 
 async def _run(*cmd, capture=False):

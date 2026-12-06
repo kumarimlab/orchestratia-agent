@@ -21,6 +21,7 @@ class ScanSpec:
     typical: str
     deps_only: bool = False
     needs_git: bool = False
+    network: bool = False          # pinned egress to exactly one address (plan 2B); else no network at all
 
 
 CATALOG = {s.id: s for s in (
@@ -34,6 +35,9 @@ CATALOG = {s.id: s for s in (
              ("suppressions without a reason", "skipped or focused tests", "removed assertions or tests",
               "placeholders left in", "removed CI steps", "edits to agent-steering files", "hidden Unicode"),
              "none", "repo", "orchestratia", 300, "512M", "under 1 min", needs_git=True),
+    ScanSpec("target.verify", "Address ownership check",
+             ("serves this target's key at /.well-known/orchestratia-verify/<token>",),
+             "light", "host_port", "orchestratia", 30, "128M", "seconds", network=True),
 )}
 
 
@@ -46,11 +50,13 @@ def describe(scan_id: str) -> str:
     if s is None:
         return f"Unknown scan: {scan_id}"
     lines = [f"{s.id}   {s.title} ({s.tool})", "  Checks:  " + "; ".join(s.checks),
-             f"  Impact:  {_IMPACT_WORDS[s.impact]}", "  Needs:   a session's repository",
+             f"  Impact:  {_IMPACT_WORDS[s.impact]}",
+             "  Needs:   " + ("one verified address of a target" if s.network else "a session's repository"),
              f"  Takes:   {s.typical} (stops after {s.timeout_s // 60} min)"]
     return "\n".join(lines)
 
 
 def public() -> list:
+    """What `orchestratia scan list` shows. The target ownership check is the hub's, not a scan anyone runs."""
     return [{k: v for k, v in asdict(s).items() if k not in ("timeout_s", "memory_max")}
-            for s in CATALOG.values()]
+            for s in CATALOG.values() if not s.network]

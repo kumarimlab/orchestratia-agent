@@ -407,8 +407,11 @@ def _capability():
     st = status()
     have = set(st["tools"])
     scans = [s.id for s in catalog.CATALOG.values() if s.tool == "orchestratia" or s.tool in have]
+    from . import netpolicy
     return {"catalog_version": catalog.CATALOG_VERSION, "scans": scans if st["sandbox"]["ok"] and os.path.isfile(sandbox.RUNNER_DIR + "/shim.py") else [],
-            "sandbox": st["sandbox"], "data": {"osv": st["osv_as_of"]}}
+            "sandbox": st["sandbox"], "data": {"osv": st["osv_as_of"]},
+            # so the hub never approves this runner for a target that is the runner itself (plan 2B)
+            "local_addresses": netpolicy.local_addresses()}
 
 
 TIMER = """[Unit]

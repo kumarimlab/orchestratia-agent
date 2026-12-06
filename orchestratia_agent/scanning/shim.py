@@ -5,22 +5,26 @@ stdin: one JSON header line, then the snapshot tar stream. stdout: JSON lines (f
 meta / one end). Unpacks with tarfile's `data` filter (no absolute paths, no `..`, no
 links leaving the tree), runs one pinned tool, parses, masks, caps. Never prints raw
 tool output; errors are masked and cut to 200 chars."""
+import http.client
 import json
 import os
 import re
 import shutil
+import socket
+import ssl
 import stat
 import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))     # -I drops the script dir
 try:                                                                  # installed layout
-    import catalog, code_agent, masking, parsers                      # noqa: E401
+    import catalog, code_agent, masking, netpolicy, parsers           # noqa: E401
 except ImportError:                                                   # package layout (tests)
     sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
-    from orchestratia_agent.scanning import catalog, code_agent, masking, parsers  # noqa: E401
+    from orchestratia_agent.scanning import catalog, code_agent, masking, netpolicy, parsers  # noqa: E401
 
 MAX_FINDINGS, HEADER_MAX = 5000, 64 * 1024
 SEVERITY_RANK = {s: i for i, s in enumerate(("critical", "high", "medium", "low", "info"))}
@@ -453,6 +457,20 @@ def _str_or_none(v):
     return v if isinstance(v, str) else None
 
 
+def _clean_target(t):
+    if not isinstance(t, dict):
+        return None
+    port = t.get("port")
+    return {"address": _str_or_none(t.get("address")), "host": _str_or_none(t.get("host")),
+            "port": port if isinstance(port, int) and not isinstance(port, bool) and 0 < port < 65536 else None}
+
+
+def _clean_verify(v):
+    if not isinstance(v, dict):
+        return None
+    return {"path": _str_or_none(v.get("path")), "body": _str_or_none(v.get("body"))}
+
+
 def clean_header(hdr):
     if not isinstance(hdr, dict):
         return None
@@ -461,7 +479,136 @@ def clean_header(hdr):
     known = hdr.get("known")
     return {"scan_id": hdr.get("scan_id"), "since": _str_or_none(hdr.get("since")), "tools": tools,
             "osv_db": _str_or_none(hdr.get("osv_db")), "data_as_of": _str_or_none(hdr.get("data_as_of")),
-            "known": [k for k in known if isinstance(k, str)] if isinstance(known, list) else []}
+            "known": [k for k in known if isinstance(k, str)] if isinstance(known, list) else [],
+            "target": _clean_target(hdr.get("target")), "verify": _clean_verify(hdr.get("verify"))}
+
+
+# ── the target ownership check (hub plan 2B, Task 6) ──────────────────────────
+VERIFY_DEADLINE_S = 10
+VERIFY_CONNECT_S = 5
+VERIFY_BODY_MAX = 4096
+_PROBES = {socket.AF_INET: (("127.0.0.9", 9), ("192.0.2.1", 9)),
+           socket.AF_INET6: (("::1", 9), ("2001:db8::1", 9))}
+PINNING_OFF = "network pinning isn't enforced on this server (systemd IP filtering); the check didn't run"
+
+
+def _pinning_enforced(family):
+    """True when the cgroup egress filter answers for this sandbox: a UDP send to an address outside the pin
+    fails with EPERM at once (TCP to a filtered address merely times out). Anything else — sent, refused,
+    unreachable — means the pin isn't there, and the check must not run."""
+    for addr in _PROBES[family]:
+        s = socket.socket(family, socket.SOCK_DGRAM)
+        try:
+            s.sendto(b"\0", addr)
+            return False
+        except PermissionError:
+            pass
+        except OSError:
+            return False
+        finally:
+            s.close()
+    return True
+
+
+def host_header(host, address, port, scheme):
+    h = f"[{host}]" if ":" in host else host
+    if port is not None and port != (443 if scheme == "https" else 80):
+        h += f":{port}"
+    return h
+
+
+def _result(ok, reason, status=None, scheme=None):
+    return {"ok": ok, "status": status, "scheme": scheme, "reason": reason}
+
+
+def _fetch(scheme, address, host, port, path, expected, deadline):
+    """One GET of `path` from `address`, sent with Host: <host>; never follows a redirect."""
+    port = port or (443 if scheme == "https" else 80)
+    left = lambda: max(0.1, deadline - time.monotonic())        # noqa: E731
+    try:
+        sock = socket.create_connection((address, port), timeout=min(VERIFY_CONNECT_S, left()))
+    except socket.timeout:
+        return _result(False, "timeout", scheme=scheme)
+    except OSError:
+        return _result(False, "connect_failed", scheme=scheme)
+    try:
+        if scheme == "https":
+            ctx = ssl.create_default_context()
+            name = None if netpolicy._parse(host) is not None else host
+            if name is None:                                      # a bare IP: the key is the proof, not the cert
+                ctx.check_hostname, ctx.verify_mode = False, ssl.CERT_NONE
+            sock.settimeout(left())
+            try:
+                sock = ctx.wrap_socket(sock, server_hostname=name)
+            except (ssl.SSLError, ssl.CertificateError):
+                return _result(False, "tls_error", scheme=scheme)
+        sock.settimeout(left())
+        req = (f"GET {path} HTTP/1.1\r\nHost: {host_header(host, address, port, scheme)}\r\n"
+               "User-Agent: orchestratia-verify/1\r\nAccept: */*\r\nConnection: close\r\n\r\n")
+        sock.sendall(req.encode("ascii"))
+        resp = http.client.HTTPResponse(sock)
+        resp.begin()
+        if 300 <= resp.status < 400:
+            return _result(False, "redirect", resp.status, scheme)
+        if resp.status != 200:
+            return _result(False, "http_error", resp.status, scheme)
+        body = b""
+        while len(body) <= VERIFY_BODY_MAX:
+            if time.monotonic() >= deadline:
+                return _result(False, "timeout", resp.status, scheme)
+            sock.settimeout(left())
+            chunk = resp.read(1024)
+            if not chunk:
+                break
+            body += chunk
+        if len(body) > VERIFY_BODY_MAX:
+            return _result(False, "too_large", resp.status, scheme)
+        ok = body.strip() == expected.encode()
+        return _result(ok, "token_ok" if ok else "token_mismatch", resp.status, scheme)
+    except socket.timeout:
+        return _result(False, "timeout", scheme=scheme)
+    except (http.client.HTTPException, ValueError):
+        return _result(False, "http_error", scheme=scheme)
+    except OSError:
+        return _result(False, "connect_failed", scheme=scheme)
+    finally:
+        try:
+            sock.close()
+        except OSError:
+            pass
+
+
+def verify_target(target, verify, schemes=("https", "http"), address_ok=None):
+    """Does `target.address` serve the expected key at the expected path for `target.host`? The inputs are
+    checked again here, whatever the runner and launcher did: a global address, the fixed path, a plain
+    host (revision 2, M11)."""
+    target, verify = target or {}, verify or {}
+    address, host = target.get("address"), target.get("host")
+    check = address_ok or (lambda a: netpolicy.check(a, global_only=True) == a)
+    if not (isinstance(address, str) and check(address) and netpolicy.host_ok(host, address)
+            and netpolicy.verify_ok(verify.get("path"), verify.get("body"))):
+        return _result(False, "refused_address")
+    family = socket.AF_INET6 if ":" in address else socket.AF_INET
+    if not _pinning_enforced(family):
+        return _result(False, "pinning_not_enforced")
+    deadline = time.monotonic() + VERIFY_DEADLINE_S
+    out = None
+    for scheme in schemes:
+        out = _fetch(scheme, address, host, target.get("port"), verify["path"], verify["body"], deadline)
+        if out["reason"] not in ("connect_failed", "tls_error") or time.monotonic() >= deadline:
+            break
+    return out
+
+
+def verify_main(hdr):
+    known = hdr["known"]
+    res = verify_target(hdr.get("target"), hdr.get("verify"))
+    emit({"type": "meta", "tool_version": "orchestratia", "data_as_of": None, "manifests_scanned": [], "verify": res})
+    if res["reason"] == "pinning_not_enforced":
+        end("failed", PINNING_OFF, known)
+    if res["reason"] == "refused_address":
+        end("failed", "the runner refused this address", known)
+    end("done", None, known)
 
 
 def main():
@@ -476,6 +623,8 @@ def main():
     spec = catalog.get(str(hdr["scan_id"]))
     if spec is None:
         end("failed", f"unknown scan: {hdr['scan_id']}", known)
+    if spec.network:
+        verify_main(hdr)
     work = tempfile.mkdtemp(prefix="scan-", dir=os.environ.get("TMPDIR") or None)
     src = os.path.join(work, "src")
     os.makedirs(src)

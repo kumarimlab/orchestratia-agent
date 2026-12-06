@@ -7,7 +7,7 @@ import logging
 import os
 import re
 
-from . import catalog, masking, pack, sandbox
+from . import catalog, masking, netpolicy, pack, sandbox
 from . import launch as launch_codes
 
 log = logging.getLogger("orchestratia.scan")
@@ -111,6 +111,20 @@ def _clean_dropped(d):
             and 0 < v < 2 ** 31}
 
 
+_VERIFY_REASONS = ("token_ok", "token_mismatch", "http_error", "tls_error", "connect_failed", "timeout", "redirect",
+                   "too_large", "pinning_not_enforced", "refused_address")
+
+
+def _clean_verify(v):
+    """A target ownership check's result (hub plan 2B), or None."""
+    if not isinstance(v, dict) or v.get("reason") not in _VERIFY_REASONS or not isinstance(v.get("ok"), bool):
+        return None
+    st = v.get("status")
+    return {"ok": v["ok"] and v["reason"] == "token_ok", "reason": v["reason"],
+            "status": st if isinstance(st, int) and not isinstance(st, bool) and 0 <= st <= 999 else None,
+            "scheme": v.get("scheme") if v.get("scheme") in ("https", "http") else None}
+
+
 def _clean_meta(meta):
     meta = meta if isinstance(meta, dict) else {}
     tv, asof, ms = meta.get("tool_version"), meta.get("data_as_of"), meta.get("manifests_scanned")
@@ -118,7 +132,7 @@ def _clean_meta(meta):
             "data_as_of": asof if isinstance(asof, str) and len(asof) <= 32 else None,
             "manifests_scanned": [_mc(m, 512) for m in ms if isinstance(m, str)][:200]
             if isinstance(ms, list) else [],
-            "scope": _clean_scope(meta.get("scope"))}
+            "scope": _clean_scope(meta.get("scope")), "verify": _clean_verify(meta.get("verify"))}
 
 
 def _plain_error(e):
@@ -270,6 +284,8 @@ class ScanRunner:
                     "error": _mc(error, 200) if error else None}
             if meta["dropped"]:
                 body["dropped"] = meta["dropped"]           # findings not uploaded, per severity
+            if meta["verify"] is not None:
+                body["verify"] = meta["verify"]
             await self.hub.post(f"/server/security/runs/{rid}/complete", body)
         except Exception:
             log.exception(f"scan {rid}: could not report completion ({status}) to the hub")
@@ -330,6 +346,9 @@ class ScanRunner:
 
     async def _outcome(self, rid, msg, dropped=None):
         """Runs the scan; returns (status, error, meta) for /complete. Posts findings, never complete."""
+        net_spec = catalog.get(str(msg.get("scan_id")))
+        if net_spec is not None and net_spec.network:          # no session, no repository (plan 2B, M8)
+            return await self._outcome_network(rid, msg, net_spec)
         live = None
         if self.sessions is not None:
             try:
@@ -548,6 +567,88 @@ class ScanRunner:
                     await helper_stop()
                 except Exception:
                     log.exception(f"scan {rid}: could not stop the snapshot helper")
+
+    async def _outcome_network(self, rid, msg, spec):
+        """A scan pinned to one address (hub plan 2B: the target ownership check). Checked here as well as in
+        the launcher and the sandbox: a compromised hub mustn't aim the runner at its own network."""
+        target = msg.get("target") if isinstance(msg.get("target"), dict) else {}
+        verify = msg.get("verify") if isinstance(msg.get("verify"), dict) else {}
+        address = target.get("address")
+        refused = {"verify": {"ok": False, "reason": "refused_address"}}
+        if (netpolicy.check(address, global_only=spec.id == "target.verify") != address
+                or not netpolicy.host_ok(target.get("host"), address)
+                or (spec.id == "target.verify" and not netpolicy.verify_ok(verify.get("path"), verify.get("body")))):
+            return "failed", "the hub sent an address or path this runner refuses", refused
+        if await asyncio.to_thread(netpolicy.is_local, address):
+            return "failed", "that address belongs to this runner; use a runner-local target", refused
+        try:
+            ok, why = await asyncio.to_thread(self.support)
+        except asyncio.CancelledError:
+            return "cancelled", None, None
+        if not ok:
+            return "failed", f"this runner can't sandbox scans: {why}", None
+        if not os.path.isfile(os.path.join(self.runner_dir, "shim.py")):
+            return "failed", "the scanner pack isn't installed on this server", None
+        why = await asyncio.to_thread(pack.integrity_problem, self.runner_dir, [], None, self.trusted_uids)
+        if why:
+            log.error(f"scan {rid}: scanner pack integrity check failed: {why}")
+            return "failed", "the scanner pack's files aren't root-owned and protected on this server", None
+        hdr = {"scan_id": spec.id, "target": {"address": address, "host": target.get("host"), "port": target.get("port")},
+               "verify": {"path": verify.get("path"), "body": verify.get("body")}, "known": []}
+        box = {}
+        try:
+            await _SWEEP_DONE.wait()
+            async with self._other:
+                return await asyncio.wait_for(self._run_network(rid, spec, hdr, address, box),
+                                              spec.timeout_s + self.run_grace)
+        except asyncio.TimeoutError:
+            return "timed_out", OUT_OF_TIME, box.get("meta")
+        except asyncio.CancelledError:
+            return "cancelled", None, box.get("meta")
+        except Exception as e:
+            log.exception(f"scan {rid} failed")
+            return "failed", _plain_error(e), box.get("meta")
+
+    async def _run_network(self, rid, spec, hdr, address, box):
+        await self._progress(rid, "scanning", f"running {spec.id} in the sandbox")
+        cmd = sandbox.launch_argv(rid, spec, allow=address)
+        via_launcher = cmd[0] == "sudo"
+        proc = await self.launch(cmd)
+        try:
+            proc.stdin.write(json.dumps(hdr).encode() + b"\n")
+            await proc.stdin.drain()
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        finally:
+            proc.stdin.close()
+        end, any_output = None, False
+        while True:
+            line = await proc.stdout.readline()
+            if not line:
+                break
+            any_output = True
+            try:
+                obj = json.loads(line)
+            except (ValueError, UnicodeDecodeError):
+                continue
+            kind = obj.get("type") if isinstance(obj, dict) else None
+            if kind == "meta":
+                box["meta"] = obj
+            elif kind == "end":
+                end = obj
+        try:
+            await asyncio.wait_for(proc.wait(), 30)
+        except asyncio.TimeoutError:
+            pass
+        if via_launcher and not any_output:
+            why = await self._launcher_failure(proc.returncode)
+            if why:
+                return "failed", why, box.get("meta")
+        if end is None:
+            return "failed", "the check stopped without a result", box.get("meta")
+        status = end.get("status") if end.get("status") in _END_STATUSES else "failed"
+        error = end.get("error")
+        return status, (str(error) if error is not None else None), box.get("meta")
 
     @staticmethod
     async def _launcher_failure(rc):

@@ -14,7 +14,7 @@ import time
 RUNNER_DIR = "/opt/orchestratia/scanners/runner"
 # What `pack.sync_runner_files` copies into RUNNER_DIR (root-owned; the launcher runs from it).
 RUNNER_FILES = ("shim.py", "masking.py", "parsers.py", "code_agent.py", "catalog.py", "sandbox.py", "launch.py",
-                "netpolicy.py", "gitleaks.toml")
+                "netpolicy.py", "target_scans.py", "gitleaks.toml")
 RUNNER_STAMP = RUNNER_DIR + "/RUNNER_SHA256"     # runner_hash of the copies, written at install
 OUT_OF_DATE = "the scanner runner is out of date — run: sudo orchestratia scanners install"
 STATE_ROOT = "/var/lib/private/orc-scan"
@@ -226,12 +226,31 @@ def parent_slice_allow():
     return " ".join(x for x in out if x)
 
 
+ALLOW_PRIVATE_PATH = RUNNER_DIR + "/allow_private"      # written by `scanners install --allow-private` (root)
+
+
+def private_allowed():
+    """The box owner let network scans reach private addresses (plan 2C-1 R2-M8). A link or anything but a
+    root-owned regular file holding "1" counts as no."""
+    try:
+        st = os.lstat(ALLOW_PRIVATE_PATH)
+        if not os.path.isfile(ALLOW_PRIVATE_PATH) or os.path.islink(ALLOW_PRIVATE_PATH) or st.st_uid not in (0, os.geteuid()):
+            return False
+        with open(ALLOW_PRIVATE_PATH) as f:
+            return f.read().strip() == "1"
+    except OSError:
+        return False
+
+
 def network_refusal(spec, address):
-    """Why a network scan may not be pinned to `address` on this machine, or None. Run by the root launcher and,
-    for a daemon that is root itself, by launch_argv (final review I2)."""
+    """Why a network scan may not be pinned to `address` on this machine, or None. Run by the root launcher,
+    by a daemon that is root itself (launch_argv, final review I2), by the runner and by the shim."""
     np_ = _netpolicy()
     if np_.check(address, global_only=spec.id == "target.verify") != address:
         return "this runner refuses that address"
+    if spec.id != "target.verify" and np_.check(address, global_only=True) != address and not private_allowed():
+        return ("this runner doesn't scan private addresses; its owner can allow it with "
+                "sudo orchestratia scanners install --allow-private")
     if np_.is_local(address):
         return "that address belongs to this runner; use a runner-local target"
     widened = parent_slice_allow()

@@ -32,7 +32,7 @@ CLEAN_ENV = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LANG": "C.UTF-8"}
 # Everything `pack.sync_runner_files` puts beside this file (pack.RUNNER_FILES): all of it reaches root or the
 # sandbox, so all of it must be root's alone.
 _CHECKED = ("launch.py", "sandbox.py", "catalog.py", "shim.py", "masking.py", "parsers.py", "code_agent.py",
-            "netpolicy.py", "gitleaks.toml")
+            "netpolicy.py", "target_scans.py", "gitleaks.toml")
 
 
 def _safe_tree(paths):
@@ -92,6 +92,9 @@ def main(argv, *, execvp=_exec, euid=os.geteuid):
         if address is not None:
             if netpolicy.check(address, global_only=spec.id == "target.verify") != address or netpolicy.is_local(address):
                 return EX_USAGE
+            if spec.id != "target.verify" and netpolicy.check(address, global_only=True) != address \
+                    and not sandbox.private_allowed():
+                return EX_USAGE                        # private addresses need --allow-private (plan 2C-1 R2-M8)
             widened = _parent_slice_allow()
             if widened:
                 print(f"scan-launch: refusing: a parent slice allows extra addresses ({widened[:200]})", file=sys.stderr)

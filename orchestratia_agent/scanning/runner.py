@@ -6,6 +6,7 @@ import json
 import logging
 import os
 import re
+import time
 
 from . import catalog, masking, netpolicy, pack, sandbox
 from . import launch as launch_codes
@@ -83,12 +84,20 @@ def validate_finding(obj):
     if not isinstance(obj, dict) or set(obj) != set(_KEYS) or obj.get("severity") not in _SEVERITIES:
         return None
     loc, refs = obj.get("location"), obj.get("references")
-    if not isinstance(loc, dict) or loc.get("kind") != "file" or not isinstance(refs, dict):
+    if not isinstance(loc, dict) or loc.get("kind") not in ("file", "host") or not isinstance(refs, dict):
         return None
     out = {k: obj[k] for k in _KEYS}
     for k in ("scan_id", "rule_id", "title", "description", "tool", "tool_version"):
         out[k] = _mc(out[k] or "", 512)
     out["evidence"] = _mc(out["evidence"] or "", 2048)
+    if loc.get("kind") == "host":
+        # a target scan's finding: only the port comes from the sandbox; the hub fills host and address
+        port = loc.get("port")
+        out["location"] = {"kind": "host",
+                           "port": port if isinstance(port, int) and not isinstance(port, bool) and 0 < port < 65536 else None,
+                           "protocol": "tcp"}
+        out["references"] = {k: _strs(refs.get(k), 20, 512) for k in ("cwe", "cve", "urls")}
+        return out
     line = loc.get("line")
     out["location"] = {"kind": "file", "path": _mc(loc.get("path") or "", 512),
                        "line": line if isinstance(line, int) and not isinstance(line, bool) else None}
@@ -99,7 +108,12 @@ def validate_finding(obj):
 def _clean_scope(sc):
     """{"mode": full|change|nothing_to_compare|tool, "history": bool}, or None when unknown/invalid."""
     if isinstance(sc, dict) and sc.get("mode") in _SCOPE_MODES and isinstance(sc.get("history"), bool):
-        return {"mode": sc["mode"], "history": sc["history"]}
+        out = {"mode": sc["mode"], "history": sc["history"]}
+        if isinstance(sc.get("reachable"), bool):          # target scans (plan 2C-1)
+            out["reachable"] = sc["reachable"]
+        if isinstance(sc.get("ports"), str) and len(sc["ports"]) <= 8192:
+            out["ports"] = sc["ports"]
+        return out
     return None
 
 
@@ -133,6 +147,24 @@ def _clean_meta(meta):
             "manifests_scanned": [_mc(m, 512) for m in ms if isinstance(m, str)][:200]
             if isinstance(ms, list) else [],
             "scope": _clean_scope(meta.get("scope")), "verify": _clean_verify(meta.get("verify"))}
+
+
+TARGET_SCANS = ("net.ports", "web.tls")
+STALE_AFTER_S, SKEW_S = 600, 300
+
+
+def times_problem(msg, now=None):
+    """Why a target scan must not run now, or None (plan 2C-1 R2-M11): sent over 10 minutes ago (it sat out an
+    outage), or the clocks disagree by more than 5 minutes either way."""
+    now = time.time() if now is None else now
+    d = msg.get("dispatched_at")
+    if not isinstance(d, (int, float)) or isinstance(d, bool):
+        return "the hub didn't say when it sent this scan; update the hub"
+    if d - now > SKEW_S:
+        return "this server's clock is behind the hub's by over 5 minutes; check this server's clock"
+    if now - d > STALE_AFTER_S + SKEW_S:
+        return "this scan was sent over 10 minutes ago; start it again"
+    return None
 
 
 def _plain_error(e):
@@ -317,6 +349,9 @@ class ScanRunner:
         task = asyncio.current_task()
         self.tasks[rid] = task
         try:
+            if str(msg.get("scan_id")) in TARGET_SCANS:
+                await self._handle_target(rid, msg)
+                return
             await self._handle(rid, msg)
         finally:
             if self.tasks.get(rid) is task:
@@ -568,6 +603,69 @@ class ScanRunner:
                 except Exception:
                     log.exception(f"scan {rid}: could not stop the snapshot helper")
 
+    async def _handle_target(self, rid, msg):
+        """net.ports / web.tls (plan 2C-1): checks, then a slot, then the ack (carrying the address a private
+        host name resolved to, for the hub to judge), then the scan. The slot comes before the ack so the hub
+        never counts a run as running while it waits here (R2-H4)."""
+        spec = catalog.get(str(msg.get("scan_id")))
+        target = msg.get("target") if isinstance(msg.get("target"), dict) else {}
+        address, ack, why = target.get("address"), {}, times_problem(msg)
+        if why is None and address is None:
+            address, why = await asyncio.to_thread(netpolicy.resolve_private, target.get("host"))
+            if address:
+                ack = {"address": address}
+        if why is None and (netpolicy.check(address) != address or not netpolicy.host_ok(target.get("host"), address)):
+            why = "the hub sent an address this runner refuses"
+        if why is None and netpolicy.check(address, global_only=True) != address and not sandbox.private_allowed():
+            why = ("this runner doesn't scan private addresses; its owner can allow it with "
+                   "sudo orchestratia scanners install --allow-private")
+        if why is None and await asyncio.to_thread(netpolicy.is_local, address):
+            why = "that address belongs to this runner; use a runner-local target"
+        meta, status = None, "failed"
+        await _SWEEP_DONE.wait()
+        async with self._other:
+            try:
+                if await self.hub.post(f"/server/security/runs/{rid}/ack", ack) != 200:
+                    log.info(f"scan {rid}: hub refused the ack; not running")
+                    return
+            except Exception:
+                log.exception(f"scan {rid}: ack failed")
+                return
+            if why is None:
+                why = times_problem(msg)                # waited for the slot: check again
+            if why is None:
+                try:
+                    ok, swhy = await asyncio.to_thread(self.support)
+                except asyncio.CancelledError:
+                    ok, swhy = False, "cancelled"
+                if not ok:
+                    why = f"this runner can't sandbox scans: {swhy}"
+            if why is None:
+                hdr = {"scan_id": spec.id, "target": {"address": address, "host": target.get("host") or address,
+                                                      "port": target.get("port")},
+                       "limits": msg.get("limits") if isinstance(msg.get("limits"), dict) else {},
+                       "scan": msg.get("scan") if isinstance(msg.get("scan"), dict) else {},
+                       "tools": pack.tool_paths(), "known": []}
+                box = {}
+                try:
+                    status, why, meta = await asyncio.wait_for(self._run_network(rid, spec, hdr, address, box),
+                                                               spec.timeout_s + self.run_grace)
+                except asyncio.TimeoutError:
+                    status, why, meta = "timed_out", OUT_OF_TIME, box.get("meta")
+                except asyncio.CancelledError:
+                    status, why, meta = "cancelled", None, box.get("meta")
+                except Exception as e:
+                    log.exception(f"scan {rid} failed")
+                    status, why, meta = "failed", _plain_error(e), box.get("meta")
+        try:
+            stopped = await self.stop(rid) is not False
+        except Exception:
+            stopped = False
+        if not stopped:
+            self._unclean.add(rid)
+            status, why = "failed", "the scan sandbox couldn't be cleaned up"
+        await self._complete(rid, status, why, meta, {})
+
     async def _outcome_network(self, rid, msg, spec):
         """A scan pinned to one address (hub plan 2B: the target ownership check). Checked here as well as in
         the launcher and the sandbox: a compromised hub mustn't aim the runner at its own network."""
@@ -624,7 +722,7 @@ class ScanRunner:
             pass
         finally:
             proc.stdin.close()
-        end, any_output = None, False
+        end, any_output, batch, posted = None, False, [], 0
         while True:
             line = await proc.stdout.readline()
             if not line:
@@ -639,6 +737,17 @@ class ScanRunner:
                 box["meta"] = obj
             elif kind == "end":
                 end = obj
+            elif kind == "finding" and spec.id in TARGET_SCANS and len(batch) + posted < MAX_FINDINGS:
+                f = validate_finding(obj.get("finding"))
+                if f:
+                    batch.append(f)
+                    if len(batch) >= CHUNK:
+                        if not await self._post_findings(rid, batch):
+                            return "failed", "couldn't upload findings to the hub", box.get("meta")
+                        posted += len(batch)
+                        batch = []
+        if batch and not await self._post_findings(rid, batch):
+            return "failed", "couldn't upload findings to the hub", box.get("meta")
         try:
             await asyncio.wait_for(proc.wait(), 30)
         except asyncio.TimeoutError:

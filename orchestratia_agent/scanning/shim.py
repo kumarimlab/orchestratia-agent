@@ -21,10 +21,10 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))     # -I drops the script dir
 try:                                                                  # installed layout
-    import catalog, code_agent, masking, netpolicy, parsers           # noqa: E401
+    import catalog, code_agent, masking, netpolicy, parsers, sandbox, target_scans  # noqa: E401
 except ImportError:                                                   # package layout (tests)
     sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
-    from orchestratia_agent.scanning import catalog, code_agent, masking, netpolicy, parsers  # noqa: E401
+    from orchestratia_agent.scanning import catalog, code_agent, masking, netpolicy, parsers, sandbox, target_scans  # noqa: E401
 
 MAX_FINDINGS, HEADER_MAX = 5000, 64 * 1024
 SEVERITY_RANK = {s: i for i, s in enumerate(("critical", "high", "medium", "low", "info"))}
@@ -480,7 +480,9 @@ def clean_header(hdr):
     return {"scan_id": hdr.get("scan_id"), "since": _str_or_none(hdr.get("since")), "tools": tools,
             "osv_db": _str_or_none(hdr.get("osv_db")), "data_as_of": _str_or_none(hdr.get("data_as_of")),
             "known": [k for k in known if isinstance(k, str)] if isinstance(known, list) else [],
-            "target": _clean_target(hdr.get("target")), "verify": _clean_verify(hdr.get("verify"))}
+            "target": _clean_target(hdr.get("target")), "verify": _clean_verify(hdr.get("verify")),
+            "limits": hdr.get("limits") if isinstance(hdr.get("limits"), dict) else {},
+            "scan": hdr.get("scan") if isinstance(hdr.get("scan"), dict) else {}}
 
 
 # ── the target ownership check (hub plan 2B, Task 6) ──────────────────────────
@@ -600,6 +602,72 @@ def verify_target(target, verify, schemes=("https", "http"), address_ok=None):
     return out
 
 
+def target_main(hdr, spec):
+    """net.ports and web.tls (plan 2C-1 Task 6): checks first (address, private opt-in, the pinning self-test),
+    then one tool, findings with only the port from the tool, a scope that says what was covered."""
+    known = hdr["known"]
+    t = hdr.get("target") or {}
+    address, host, port = t.get("address"), t.get("host") or t.get("address"), t.get("port")
+    # The launcher already checked slices and this machine's own addresses (it can run systemctl; the sandbox
+    # can't): here, the address itself and the box owner's private opt-in, once more.
+    if not isinstance(address, str) or netpolicy.check(address) != address:
+        end("failed", "the runner refused this address", known)
+    if netpolicy.check(address, global_only=True) != address and not sandbox.private_allowed():
+        end("failed", "this runner doesn't scan private addresses", known)
+    if not netpolicy.host_ok(host, address):
+        end("failed", "the runner refused this host name", known)
+    family = socket.AF_INET6 if ":" in address else socket.AF_INET
+    if not _pinning_enforced(family):
+        end("failed", PINNING_OFF, known)
+    limits, opts = hdr.get("limits") or {}, hdr.get("scan") or {}
+    public = bool(opts.get("public"))
+    work = tempfile.mkdtemp(prefix="scan-", dir=os.environ.get("TMPDIR") or None)
+    env = {"PATH": "/usr/bin:/bin", "HOME": os.environ.get("HOME", work), "TMPDIR": work, "LANG": "C.UTF-8"}
+    deadline = time.monotonic() + max(60, min(spec.timeout_s, target_scans.mode_deadline_s(limits)) - 60)
+    if spec.id == "net.ports":
+        binary = hdr["tools"].get("naabu")
+        if not binary or not os.path.isfile(binary):
+            end("failed", "naabu is not installed on this runner", known)
+        lines, timed_out = target_scans.stream_with_deadline(target_scans.naabu_argv(binary, address, limits),
+                                                             deadline, env)
+        ports = {p for p in (target_scans.parse_naabu_line(x, address) for x in lines) if p}
+        reachable = bool(ports) or target_scans.reachable_by_refusal(address)
+        findings = target_scans.port_findings(ports, public, "2.7.0")
+        scope = {"mode": "tool", "history": False, "reachable": reachable and not timed_out,
+                 "ports": target_scans.scanned_ports(limits)}
+        tool_version = "naabu 2.7.0"
+    else:
+        mode = opts.get("tls_mode") if opts.get("tls_mode") in ("basic", "full") else "basic"
+        if mode == "basic":
+            findings, reachable = target_scans.tls_basic(address, host, port, catalog.CATALOG_VERSION)
+            timed_out, tool_version = False, "orchestratia tls-basic"
+        else:
+            script = hdr["tools"].get("testssl")
+            if not script or not os.path.isfile(script):
+                end("failed", "testssl.sh is not installed on this runner", known)
+            out = os.path.join(work, "testssl.json")
+            _, timed_out = target_scans.stream_with_deadline(
+                target_scans.testssl_argv(script, address, host, port, out), deadline, env)
+            try:
+                with open(out, encoding="utf-8", errors="replace") as fh:
+                    text = fh.read(8 * 1024 * 1024)
+            except OSError:
+                text = ""
+            findings = target_scans.parse_testssl(text, port or 443, "3.2.5")
+            reachable = bool(text.strip())
+            tool_version = "testssl.sh 3.2.5"
+        scope = {"mode": "tool", "history": False, "reachable": bool(reachable) and not timed_out}
+    emit({"type": "meta", "tool_version": tool_version, "data_as_of": None, "manifests_scanned": [], "scope": scope})
+    for f in findings[:MAX_FINDINGS]:
+        masking.mask_finding(f, known)
+        emit({"type": "finding", "finding": f})
+    if timed_out:
+        end("truncated", "the scan ran out of time; results are partial", known)
+    if not scope["reachable"]:
+        end("done", "the address didn't answer; nothing was fixed", known)
+    end("done", None, known)
+
+
 def verify_main(hdr):
     known = hdr["known"]
     res = verify_target(hdr.get("target"), hdr.get("verify"))
@@ -624,7 +692,9 @@ def main():
     if spec is None:
         end("failed", f"unknown scan: {hdr['scan_id']}", known)
     if spec.network:
-        verify_main(hdr)
+        if spec.id == "target.verify":
+            verify_main(hdr)
+        target_main(hdr, spec)
     work = tempfile.mkdtemp(prefix="scan-", dir=os.environ.get("TMPDIR") or None)
     src = os.path.join(work, "src")
     os.makedirs(src)

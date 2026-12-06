@@ -114,3 +114,36 @@ def local_addresses(limit=64):
     except (OSError, ValueError, IndexError):
         pass
     return out[:limit]
+
+
+# The hub's private ranges (scan_netpolicy._PRIVATE), not ipaddress.is_private: Python counts test-nets as private
+# and CGNAT/Tailscale (100.64/10) as not (plan 2C-1 R2-H2).
+_HUB_PRIVATE = tuple(ipaddress.ip_network(n) for n in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16",
+                                                       "fc00::/7", "100.64.0.0/10"))
+
+
+def is_private_hub(text):
+    ip = _parse(text)
+    return ip is not None and any(ip.version == n.version and ip in n for n in _HUB_PRIVATE)
+
+
+def resolve_private(host, resolver=socket.getaddrinfo):
+    """(address, None) when every address `host` resolves to here is private and allowed; the first one is the
+    one to scan. Else (None, why). The hub judges the answer again at ack (plan 2C-1 R2-H2)."""
+    if not isinstance(host, str) or _parse(host) is not None or not host_ok(host, None):
+        return None, "the target's host name isn't valid"
+    try:
+        answers = resolver(host, None, type=socket.SOCK_STREAM)
+    except (OSError, UnicodeError):
+        return None, f"{host} doesn't resolve on this runner"
+    addrs = []
+    for ai in answers:
+        a = str(ai[4][0]).split("%")[0]
+        if a not in addrs:
+            addrs.append(a)
+    if not addrs:
+        return None, f"{host} doesn't resolve on this runner"
+    bad = [a for a in addrs if check(a) != a or not is_private_hub(a)]
+    if bad:
+        return None, f"{host} resolves to {', '.join(bad[:4])}, which a private target can't use"
+    return addrs[0], None

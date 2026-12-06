@@ -266,3 +266,22 @@ def test_runner_refuses_a_bad_address_from_the_hub(monkeypatch, tmp_path):
     asyncio.run(r.handle(msg))
     done = [b for p, b in posted if p.endswith("/complete")]
     assert done and done[0]["status"] == "failed" and done[0].get("verify", {}).get("reason") == "refused_address", posted
+
+
+def test_root_daemon_runs_the_same_network_checks(monkeypatch):
+    """Final review I2: a daemon running as root builds the unit itself (no sudo launcher), so the address,
+    own-address and parent-slice checks must run there too."""
+    monkeypatch.setattr(sandbox, "as_root", lambda: True)
+    spec = catalog.get("target.verify")
+    monkeypatch.setattr(sandbox, "parent_slice_allow", lambda: "10.0.0.0/8")
+    with pytest.raises(sandbox.Refused):
+        sandbox.launch_argv(RID, spec, allow="93.184.215.14")
+    monkeypatch.setattr(sandbox, "parent_slice_allow", lambda: "")
+    with pytest.raises(sandbox.Refused):
+        sandbox.launch_argv(RID, spec, allow="10.0.0.5")
+    from orchestratia_agent.scanning import netpolicy
+    monkeypatch.setattr(netpolicy, "is_local", lambda a: True)
+    with pytest.raises(sandbox.Refused):
+        sandbox.launch_argv(RID, spec, allow="93.184.215.14")
+    monkeypatch.setattr(netpolicy, "is_local", lambda a: False)
+    assert "IPAddressAllow=93.184.215.14" in props(sandbox.launch_argv(RID, spec, allow="93.184.215.14"))

@@ -611,7 +611,10 @@ class ScanRunner:
 
     async def _run_network(self, rid, spec, hdr, address, box):
         await self._progress(rid, "scanning", f"running {spec.id} in the sandbox")
-        cmd = sandbox.launch_argv(rid, spec, allow=address)
+        try:
+            cmd = sandbox.launch_argv(rid, spec, allow=address)
+        except sandbox.Refused as e:
+            return "failed", str(e), {"verify": {"ok": False, "reason": "refused_address"}}
         via_launcher = cmd[0] == "sudo"
         proc = await self.launch(cmd)
         try:

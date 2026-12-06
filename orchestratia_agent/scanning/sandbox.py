@@ -198,11 +198,57 @@ def argv(run_id, spec, python=PYTHON, shim=RUNNER_DIR + "/shim.py", allow=None):
     return out + ["--", python, "-I", shim]
 
 
+class Refused(Exception):
+    """A network scan this runner won't start; the message is shown with the run."""
+
+
+def _netpolicy():
+    try:
+        from . import netpolicy                       # package layout (the daemon)
+    except ImportError:
+        import netpolicy                              # the root launcher's own copy, imported by name
+    return netpolicy
+
+
+def parent_slice_allow():
+    """Any IPAddressAllow set on the slices a scan unit runs under, or "unknown". systemd merges allow lists
+    from parent slices and allow wins, so one there would widen every pin (hub plan 2B revision 2)."""
+    out = []
+    for sl in ("-.slice", "system.slice"):
+        try:
+            r = subprocess.run([SYSTEMCTL, "show", "-p", "IPAddressAllow", "--value", sl], capture_output=True,
+                               text=True, timeout=10, env={"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LANG": "C.UTF-8"})
+        except (OSError, subprocess.SubprocessError):
+            return "unknown"
+        if r.returncode != 0:
+            return "unknown"
+        out.append(r.stdout.strip())
+    return " ".join(x for x in out if x)
+
+
+def network_refusal(spec, address):
+    """Why a network scan may not be pinned to `address` on this machine, or None. Run by the root launcher and,
+    for a daemon that is root itself, by launch_argv (final review I2)."""
+    np_ = _netpolicy()
+    if np_.check(address, global_only=spec.id == "target.verify") != address:
+        return "this runner refuses that address"
+    if np_.is_local(address):
+        return "that address belongs to this runner; use a runner-local target"
+    widened = parent_slice_allow()
+    if widened:
+        return f"a parent slice allows extra addresses ({widened[:120]}); network scans refuse to run"
+    return None
+
+
 def launch_argv(run_id, spec, allow=None):
     """What the runner executes for a run: systemd-run itself when the daemon is root, else the launcher through
     sudo with only the run id, the scan id and — for a network scan — its one address (the launcher builds the
     unit from its own root-owned copy and checks the address itself)."""
     if as_root():
+        if allow:
+            why = network_refusal(spec, allow)
+            if why:
+                raise Refused(why)
         return argv(run_id, spec, allow=allow)
     unit_name(run_id)                                  # raises ValueError on anything but a run id
     return ["sudo", "-n", LAUNCHER, "run", run_id, spec.id] + ([allow] if allow else [])

@@ -62,20 +62,8 @@ def _exec(path, argv):
 
 
 def _parent_slice_allow():
-    """Any IPAddressAllow set on the slices a scan unit runs under. systemd merges allow lists from parent
-    slices and allow wins, so one there would widen every pin (plan 2B revision 2)."""
-    import subprocess
-    out = []
-    for sl in ("-.slice", "system.slice"):
-        try:
-            r = subprocess.run([SYSTEMCTL, "show", "-p", "IPAddressAllow", "--value", sl], capture_output=True,
-                               text=True, timeout=10, env=dict(CLEAN_ENV))
-        except (OSError, subprocess.SubprocessError):
-            return "unknown"
-        if r.returncode != 0:
-            return "unknown"
-        out.append(r.stdout.strip())
-    return " ".join(x for x in out if x)
+    import sandbox
+    return sandbox.parent_slice_allow()
 
 
 def main(argv, *, execvp=_exec, euid=os.geteuid):

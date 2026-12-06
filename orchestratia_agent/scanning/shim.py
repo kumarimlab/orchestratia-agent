@@ -652,7 +652,9 @@ def target_main(hdr, spec):
                 end("failed", "testssl.sh is not installed on this runner", known)
             out = os.path.join(work, "testssl.json")
             _, timed_out, rc = target_scans.stream_with_deadline(
-                target_scans.testssl_argv(script, address, host, port, out), deadline, env)
+                target_scans.testssl_argv(script, address, host, port, out,
+                                          openssl=os.path.join(os.path.dirname(os.path.abspath(__file__)), "openssl-nx")),
+                deadline, env)
             try:
                 with open(out, encoding="utf-8", errors="replace") as fh:
                     text = fh.read(8 * 1024 * 1024)

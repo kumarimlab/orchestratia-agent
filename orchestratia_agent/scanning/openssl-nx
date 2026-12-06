@@ -1,0 +1,12 @@
+#!/bin/bash
+# testssl.sh's openssl inside the scan sandbox (hub plan 2C-1). testssl probes openssl's features with
+# `s_client` and no address, which defaults to localhost:4433. The sandbox drops packets to anything but the
+# target silently, so each probe waits out a TCP timeout (~270 s). An address-less s_client goes to the
+# reserved name invalid. instead (RFC 6761), which fails at once; everything else passes through unchanged.
+if [[ "$1" == "s_client" ]]; then
+    for a in "$@"; do
+        [[ "$a" == "-connect" ]] && exec /usr/bin/openssl "$@"
+    done
+    exec /usr/bin/openssl "$@" -connect invalid.:0
+fi
+exec /usr/bin/openssl "$@"

@@ -172,12 +172,12 @@ def stream_with_deadline(argv, deadline, env, grace=10):
     return lines, timed_out, p.wait()
 
 
-def testssl_argv(script, address, host, port, out_json):
+def testssl_argv(script, address, host, port, out_json, openssl=None):
     port = port or 443
     target = f"[{address}]:{port}" if host == address and _is_v6(address) else f"{host}:{port}"
     argv = [script, "--jsonfile", out_json, "--ip", address, "--nodns", "none", "--quiet", "--color", "0",
             "--warnings", "off", "--sneaky", "--connect-timeout", "10", "--openssl-timeout", "10",
-            "--openssl", SYSTEM_OPENSSL]
+            "--openssl", openssl or SYSTEM_OPENSSL]
     if _is_v6(address):
         argv.append("-6")
     return argv + [target]

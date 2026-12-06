@@ -485,3 +485,19 @@ def test_target_scan_checks_the_pack(monkeypatch, tmp_path):
            "limits": {"rate": 300, "ports": "top1000"}, "scan": {"tls_mode": "full", "public": True}}
     asyncio.run(r.handle(msg))
     assert not launched and "root-owned" in posted[0][1].get("refused", "") + str([b for p, b in posted if p.endswith("/complete")]), posted
+
+
+def test_full_tls_runs_testssl_with_the_wrapper_beside_the_shim(monkeypatch, capsys):
+    monkeypatch.setattr(shim, "_pinning_enforced", lambda family: True)
+    seen = {}
+
+    def fake(argv, deadline, env, grace=10):
+        seen["argv"] = argv
+        return [], False, 0
+    monkeypatch.setattr(shim.target_scans, "stream_with_deadline", fake)
+    shim.ended = False
+    with pytest.raises(shim.Done):
+        shim.target_main(_hdr("web.tls"), catalog.get("web.tls"))
+    capsys.readouterr()
+    a = seen["argv"]
+    assert a[a.index("--openssl") + 1] == os.path.join(os.path.dirname(shim.__file__), "openssl-nx")

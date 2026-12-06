@@ -231,7 +231,7 @@ def sync_runner_files(root=SCANNERS_ROOT):
     try:
         for f in RUNNER_FILES:
             shutil.copyfile(os.path.join(here, f), os.path.join(tmp, f))
-            os.chmod(os.path.join(tmp, f), 0o644)
+            os.chmod(os.path.join(tmp, f), 0o755 if f in sandbox.RUNNER_EXECUTABLES else 0o644)
         stamp = os.path.join(tmp, os.path.basename(sandbox.RUNNER_STAMP))
         with open(stamp, "w") as fh:
             fh.write(sandbox.runner_hash(tmp) + "\n")       # what was copied: a non-root daemon compares its own

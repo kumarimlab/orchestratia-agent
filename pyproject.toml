@@ -62,4 +62,4 @@ include = ["orchestratia_agent*"]
 
 # Data files the security-scan runner reads at run time (pinned gitleaks rules, tool manifest).
 [tool.setuptools.package-data]
-"orchestratia_agent.scanning" = ["gitleaks.toml", "manifest.json"]
+"orchestratia_agent.scanning" = ["gitleaks.toml", "manifest.json", "openssl-nx"]

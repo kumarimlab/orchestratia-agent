@@ -121,3 +121,32 @@ def test_testssl_prerequisites(monkeypatch):
     assert pack.testssl_problem() is None
     monkeypatch.setattr(pack, "_openssl_major", lambda: 1)
     assert "OpenSSL 3" in (pack.testssl_problem() or "")
+
+
+# ── testssl's openssl capability probes in the sandbox (real run 2026-12-06) ────────────────────────────────
+NX = os.path.join(os.path.dirname(pack.MANIFEST), "openssl-nx")
+
+
+def test_testssl_gets_the_nx_wrapper():
+    from orchestratia_agent.scanning import target_scans as ts
+    argv = ts.testssl_argv("/t/testssl.sh", "203.0.113.9", "qa.example.com", 443, "/tmp/o.json", openssl="/r/openssl-nx")
+    assert argv[argv.index("--openssl") + 1] == "/r/openssl-nx"
+
+
+def test_nx_wrapper_is_a_runner_file():
+    from orchestratia_agent.scanning import launch, sandbox
+    assert "openssl-nx" in sandbox.RUNNER_FILES and "openssl-nx" in launch._CHECKED
+    assert "openssl-nx" in sandbox.RUNNER_EXECUTABLES and os.access(NX, os.X_OK)
+
+
+def test_nx_wrapper_sends_bare_s_client_to_invalid():
+    """s_client with no address defaults to localhost:4433, which the sandbox drops silently (270 s per probe);
+    the wrapper points it at the reserved name invalid., which fails at once."""
+    import subprocess
+    import time
+    t0 = time.monotonic()
+    out = subprocess.run([NX, "s_client"], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
+    text = out.stdout + out.stderr
+    assert time.monotonic() - t0 < 20 and "4433" not in text and "BIO_lookup" in text, text
+    v = subprocess.run([NX, "version"], capture_output=True, text=True, timeout=20).stdout
+    assert v.startswith("OpenSSL ")

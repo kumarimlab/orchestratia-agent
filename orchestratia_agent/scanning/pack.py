@@ -15,6 +15,7 @@ import shutil
 import stat
 import subprocess
 import tarfile
+import zipfile
 import tempfile
 import time
 import urllib.request
@@ -173,6 +174,15 @@ def integrity_problem(runner_dir, tools, db, uids=(0,)):
     before every launch."""
     checks = [(runner_dir, True)] + [(os.path.join(runner_dir, f), False) for f in RUNNER_FILES]
     checks += [(t, False) for t in tools or ()]
+    for t in tools or ():
+        # a tool that is a tree (testssl.sh with its etc/ and utils/): every file and directory in it
+        tree = os.path.dirname(t)
+        if os.path.isdir(os.path.join(tree, "etc")):
+            for r, dirs, files in os.walk(tree, followlinks=False):
+                checks += [(os.path.join(r, d), True) for d in dirs]
+                checks += [(os.path.join(r, f), False) for f in files]
+                if len(checks) > 2000:
+                    break
     if db:
         real, why = _osv_dir(db, uids)
         if why:
@@ -238,7 +248,143 @@ def sync_runner_files(root=SCANNERS_ROOT):
     shutil.rmtree(dest + ".old", ignore_errors=True)
 
 
-def install(root=SCANNERS_ROOT, manifest=None, arch=None, fetch=_fetch, require_root=True):
+# ── target-scan tools (hub plan 2C-1 Task 5) ──────────────────────────────────
+GLIBC_NEEDED = frozenset({"libc.so.6", "libdl.so.2", "libpthread.so.0"})
+GLIBC_INTERPRETERS = ("/lib64/ld-linux-x86-64.so.2", "/lib/ld-linux-aarch64.so.1")
+TESTSSL_NEEDS = ("bash", "openssl", "hexdump", "dd", "timeout", "ps")
+ALLOW_PRIVATE = "allow_private"
+
+
+def elf_problem(path, allowed=GLIBC_NEEDED, interpreters=GLIBC_INTERPRETERS):
+    """Why the ELF at `path` can't run here, or None: a 64-bit little-endian ELF whose interpreter (if any) is
+    the system's glibc loader and whose NEEDED libraries are all in `allowed`. naabu's "musl" builds need a
+    musl loader Ubuntu and Debian don't have (plan 2C-1 R2-H1). Stdlib only: runners may lack binutils."""
+    import struct
+    try:
+        with open(path, "rb") as f:
+            data = f.read()
+    except OSError as e:
+        return f"{path} can't be read ({e})"
+    if data[:4] != b"\x7fELF" or data[4] != 2 or data[5] != 1:
+        return f"{os.path.basename(path)} isn't a 64-bit little-endian ELF program"
+    phoff, = struct.unpack_from("<Q", data, 0x20)
+    phentsize, phnum = struct.unpack_from("<HH", data, 0x36)
+    interp, dyn, loads = None, None, []
+    for i in range(min(phnum, 256)):
+        p_type, _, p_offset, p_vaddr, _, p_filesz, _, _ = struct.unpack_from("<IIQQQQQQ", data, phoff + i * phentsize)
+        if p_type == 3:
+            interp = data[p_offset:p_offset + p_filesz].rstrip(b"\0").decode("ascii", "replace")
+        elif p_type == 2:
+            dyn = (p_offset, p_filesz)
+        elif p_type == 1:
+            loads.append((p_vaddr, p_offset, p_filesz))
+    if interp is not None and interp not in interpreters:
+        return f"{os.path.basename(path)} needs the program interpreter {interp}, which this server doesn't use"
+    needed, strtab = [], None
+    if dyn:
+        off, size = dyn
+        for j in range(0, min(size, 1 << 16), 16):
+            tag, val = struct.unpack_from("<qQ", data, off + j)
+            if tag == 0:
+                break
+            if tag == 1:
+                needed.append(val)
+            elif tag == 5:
+                strtab = val
+    if needed:
+        base = next((o + strtab - v for v, o, sz in loads if strtab is not None and v <= strtab < v + sz), None)
+        if base is None:
+            return f"{os.path.basename(path)} has an unreadable library list"
+        names = {data[base + n:data.index(b"\0", base + n)].decode("ascii", "replace") for n in needed}
+        extra = sorted(names - set(allowed))
+        if extra:
+            return f"{os.path.basename(path)} needs libraries this pack doesn't allow: {', '.join(extra)}"
+    return None
+
+
+def extract_zip_member(archive, member, dest):
+    """Copy one regular file out of a zip; refuses a missing member, a path with .. or a leading /."""
+    if member.startswith("/") or ".." in member.split("/"):
+        raise InstallError(f"refusing the archive member {member!r}")
+    with zipfile.ZipFile(archive) as z:
+        try:
+            info = z.getinfo(member)
+        except KeyError:
+            raise InstallError(f"{member} isn't in the archive") from None
+        if info.is_dir() or (info.external_attr >> 16) & 0o170000 == 0o120000:
+            raise InstallError(f"{member} in the archive is not a regular file")
+        with z.open(info) as src, open(dest, "wb") as out:
+            shutil.copyfileobj(src, out)
+
+
+def extract_tree(archive, dest, skip=()):
+    """Unpack a source tarball's single top directory into `dest`: regular files and directories only (a link
+    anywhere is refused), nothing outside `dest`, the paths in `skip` (relative, e.g. "bin/") left out."""
+    os.makedirs(dest, exist_ok=True)
+    with tarfile.open(archive, mode="r:gz") as tf:
+        for m in tf.getmembers():
+            parts = m.name.split("/", 1)
+            rel = parts[1] if len(parts) > 1 else ""
+            if not rel:
+                continue
+            if m.name.startswith("/") or ".." in m.name.split("/"):
+                raise InstallError(f"refusing the archive member {m.name!r}")
+            if not (m.isfile() or m.isdir()):
+                raise InstallError(f"{m.name} in the archive is a link or device; refusing the archive")
+            if any(rel == s.rstrip("/") or rel.startswith(s) for s in skip):
+                continue
+            target = os.path.join(dest, rel)
+            if m.isdir():
+                os.makedirs(target, exist_ok=True)
+                continue
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            src = tf.extractfile(m)
+            with open(target, "wb") as out:
+                shutil.copyfileobj(src, out)
+            os.chmod(target, 0o755 if m.mode & 0o111 else 0o644)
+
+
+def _openssl_major():
+    try:
+        out = subprocess.run(["openssl", "version"], capture_output=True, text=True, timeout=10).stdout
+        return int(out.split()[1].split(".")[0])
+    except Exception:
+        return 0
+
+
+def testssl_problem():
+    """What testssl needs from the host, or None (plan 2C-1 R2-M1): it runs with the system OpenSSL 3, never
+    the 1.0.2 fork bundled in its tarball."""
+    missing = [n for n in TESTSSL_NEEDS if shutil.which(n) is None]
+    if missing:
+        return f"the TLS scan needs {', '.join(missing)} on this server"
+    if _openssl_major() < 3:
+        return "the TLS scan needs OpenSSL 3 on this server"
+    return None
+
+
+def set_allow_private(on, runner_dir=None):
+    """`scanners install --allow-private` (plan 2C-1 R2-M8): only then may network scans reach non-global
+    addresses from this box, whatever the hub asks. Root-owned, beside the runner files."""
+    path = os.path.join(runner_dir or os.path.join(SCANNERS_ROOT, "runner"), ALLOW_PRIVATE)
+    if on:
+        with open(path + ".tmp", "w") as f:
+            f.write("1\n")
+        os.chmod(path + ".tmp", 0o644)
+        os.replace(path + ".tmp", path)
+    elif os.path.lexists(path):
+        os.unlink(path)
+
+
+def allows_private(runner_dir=None):
+    path = os.path.join(runner_dir or os.path.join(SCANNERS_ROOT, "runner"), ALLOW_PRIVATE)
+    try:
+        return not os.path.islink(path) and open(path).read().strip() == "1"
+    except OSError:
+        return False
+
+
+def install(root=SCANNERS_ROOT, manifest=None, arch=None, fetch=_fetch, require_root=True, allow_private=None):
     if require_root and os.geteuid() != 0:
         raise InstallError("Run this as root: sudo orchestratia scanners install")
     if is_hub_host():
@@ -272,7 +418,14 @@ def install(root=SCANNERS_ROOT, manifest=None, arch=None, fetch=_fetch, require_
             if _sha256_file(dl) != asset["sha256"]:
                 raise InstallError(f"{name} {tool['version']}: checksum mismatch. Nothing was installed.")
             dest_bin = os.path.join(tmp, tool["binary"])
-            if asset["archive"] == "tar.gz":
+            if asset["archive"] == "zip":
+                extract_zip_member(dl, tool["binary"], dest_bin)
+                why = elf_problem(dest_bin)
+                if why:
+                    raise InstallError(f"{name} {tool['version']}: {why}. Nothing was installed.")
+            elif asset["archive"] == "tree.tar.gz":
+                extract_tree(dl, tmp, skip=("bin/",))      # testssl's bundled 1.0.2 OpenSSL is never installed
+            elif asset["archive"] == "tar.gz":
                 with tarfile.open(dl, mode="r:gz") as tf:
                     member = tf.getmember(tool["binary"])
                     if not member.isfile():
@@ -294,6 +447,8 @@ def install(root=SCANNERS_ROOT, manifest=None, arch=None, fetch=_fetch, require_
         for tmp, _ in staged:
             shutil.rmtree(tmp, ignore_errors=True)
     sync_runner_files(root)
+    if allow_private is not None:
+        set_allow_private(allow_private, os.path.join(root, "runner"))
     why = integrity_problem(os.path.join(root, "runner"), list(tool_paths(root, manifest).values()), None,
                             uids=(0, os.geteuid()))          # (0, 0) as root; tests install unprivileged
     if why:
@@ -407,9 +562,11 @@ def _capability():
     st = status()
     have = set(st["tools"])
     scans = [s.id for s in catalog.CATALOG.values() if s.tool == "orchestratia" or s.tool in have]
+    if "web.tls" in scans and testssl_problem():
+        scans.remove("web.tls")                       # testssl can't run here (missing host tools or OpenSSL 3)
     from . import netpolicy
     return {"catalog_version": catalog.CATALOG_VERSION, "scans": scans if st["sandbox"]["ok"] and os.path.isfile(sandbox.RUNNER_DIR + "/shim.py") else [],
-            "sandbox": st["sandbox"], "data": {"osv": st["osv_as_of"]},
+            "sandbox": st["sandbox"], "data": {"osv": st["osv_as_of"]}, "allow_private": allows_private(),
             # so the hub never approves this runner for a target that is the runner itself (plan 2B)
             "local_addresses": netpolicy.local_addresses()}
 

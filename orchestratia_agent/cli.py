@@ -2303,6 +2303,9 @@ def main():
         "install", help="Install the pinned scanners, the daily data refresh and the root-owned scan launcher")
     scanners_install_p.add_argument("--daemon-user", default=None,
                                     help="the agent service's user (default: its systemd User=)")
+    scanners_install_p.add_argument("--allow-private", action="store_true",
+                                    help="let network scans reach private addresses (10.x, 172.16-31.x, 192.168.x, "
+                                         "100.64.x, fc00::/7) from this server; without it only public ones")
     scanners_sub.add_parser("status", help="Show installed scanners, data date and sandbox support")
     scanners_sub.add_parser("refresh", help="Refresh vulnerability data now")
 
@@ -2440,7 +2443,10 @@ def main():
                 print(f"Error: {e}", file=sys.stderr)
                 sys.exit(1)
             try:
-                pack.install()
+                pack.install(allow_private=bool(getattr(args, "allow_private", False)))
+                why = pack.testssl_problem()
+                if why:
+                    print(f"Warning: {why}; TLS scans stay off on this server until it's installed.", file=sys.stderr)
             except Exception as e:
                 print(f"Error: {e}", file=sys.stderr)
                 sys.exit(1)

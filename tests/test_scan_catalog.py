@@ -18,7 +18,8 @@ def ok(n, c, d=""):
 
 
 CODE = {"code.secrets", "code.deps", "code.agent"}
-ok("the three code scans plus the target ownership check", set(catalog.CATALOG) == CODE | {"target.verify"},
+ok("the code scans, the target scans and the ownership check",
+   set(catalog.CATALOG) == CODE | {"net.ports", "web.tls", "target.verify"},
    sorted(catalog.CATALOG))
 ok("code scans are impact none, target repo, no network",
    all(catalog.get(i).impact == "none" and catalog.get(i).target == "repo" and not catalog.get(i).network for i in CODE))
@@ -33,7 +34,7 @@ ok("describe states impact plainly and the tool", "reads files only" in d.lower(
 ok("describe of an unknown scan says so", "unknown scan" in catalog.describe("nope").lower())
 pub = catalog.public()
 ok("public form omits limits and the ownership check", all("timeout_s" not in p and "memory_max" not in p for p in pub)
-   and {p["id"] for p in pub} == CODE)
+   and {p["id"] for p in pub} == CODE | {"net.ports", "web.tls"})
 
 print(f"\n{sum(results)}/{len(results)} passed")
 sys.exit(0 if results and all(results) else 1)

@@ -34,6 +34,40 @@
           "archive": "binary"
         }
       }
+    },
+    "naabu": {
+      "version": "2.7.0",
+      "license": "MIT",
+      "binary": "naabu",
+      "assets": {
+        "x86_64": {
+          "url": "https://github.com/projectdiscovery/naabu/releases/download/v2.7.0/naabu_2.7.0_linux_amd64.zip",
+          "sha256": "0cc77c0ca32d2f519ffbaa7665bb0e7c88c40753ab22f03551d453a1a823e9f0",
+          "archive": "zip"
+        },
+        "aarch64": {
+          "url": "https://github.com/projectdiscovery/naabu/releases/download/v2.7.0/naabu_2.7.0_linux_arm64.zip",
+          "sha256": "e88af9bbfd777e2ffab6f84696747ba74de98fafeda882c078d158a610dbd86e",
+          "archive": "zip"
+        }
+      }
+    },
+    "testssl": {
+      "version": "3.2.5",
+      "license": "GPL-2.0-only (run as a separate program; source tree as published)",
+      "binary": "testssl.sh",
+      "assets": {
+        "x86_64": {
+          "url": "https://github.com/testssl/testssl.sh/archive/refs/tags/v3.2.5.tar.gz",
+          "sha256": "23bb53d50ae093b89631e9fff547c087f632bf35f7a3d7dc78dd4ffff56cd779",
+          "archive": "tree.tar.gz"
+        },
+        "aarch64": {
+          "url": "https://github.com/testssl/testssl.sh/archive/refs/tags/v3.2.5.tar.gz",
+          "sha256": "23bb53d50ae093b89631e9fff547c087f632bf35f7a3d7dc78dd4ffff56cd779",
+          "archive": "tree.tar.gz"
+        }
+      }
     }
   }
 }

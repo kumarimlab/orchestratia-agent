@@ -35,6 +35,14 @@ CATALOG = {s.id: s for s in (
              ("suppressions without a reason", "skipped or focused tests", "removed assertions or tests",
               "placeholders left in", "removed CI steps", "edits to agent-steering files", "hidden Unicode"),
              "none", "repo", "orchestratia", 300, "512M", "under 1 min", needs_git=True),
+    ScanSpec("net.ports", "Open ports",
+             ("open TCP ports among the top 1000 (the owner may ask for all 65535)",
+              "admin and database services reachable from the internet"),
+             "light", "host", "naabu", 4800, "512M", "1–10 min", network=True),
+    ScanSpec("web.tls", "TLS configuration",
+             ("protocol versions and ciphers offered", "certificate validity, name and chain",
+              "known TLS weaknesses, on addresses proved to be yours (basic checks only on a DNS-proved address)"),
+             "light", "host_port", "testssl", 900, "512M", "1–3 min", network=True),
     ScanSpec("target.verify", "Address ownership check",
              ("serves this target's key at /.well-known/orchestratia-verify/<token>",),
              "light", "host_port", "orchestratia", 30, "128M", "seconds", network=True),
@@ -59,4 +67,4 @@ def describe(scan_id: str) -> str:
 def public() -> list:
     """What `orchestratia scan list` shows. The target ownership check is the hub's, not a scan anyone runs."""
     return [{k: v for k, v in asdict(s).items() if k not in ("timeout_s", "memory_max")}
-            for s in CATALOG.values() if not s.network]
+            for s in CATALOG.values() if not s.id.startswith("target.")]

@@ -124,9 +124,15 @@ def reachable_by_refusal(address, probe_port=1, timeout=3):
         s.close()
 
 
+class ScanFailed(Exception):
+    """A target scan that didn't observe anything it can vouch for: a fixed sentence for the hub. Never a clean
+    `done` — a clean run closes issues (final review C1)."""
+
+
 def stream_with_deadline(argv, deadline, env, grace=10):
     """Run `argv`, collecting stdout lines until it exits or `deadline` (monotonic) passes; then SIGTERM, a
-    grace period, SIGKILL. Returns (lines, timed_out). stderr is discarded: tool text never reaches the hub."""
+    grace period, SIGKILL. Returns (lines, timed_out, returncode). stderr is discarded: tool text never
+    reaches the hub."""
     p = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL,
                          env=env, start_new_session=True)
     lines, buf, timed_out = [], b"", False
@@ -163,7 +169,7 @@ def stream_with_deadline(argv, deadline, env, grace=10):
                 p.wait()
         if buf:
             lines.append(buf.decode("utf-8", "replace"))
-    return lines, timed_out
+    return lines, timed_out, p.wait()
 
 
 def testssl_argv(script, address, host, port, out_json):
@@ -179,22 +185,8 @@ def testssl_argv(script, address, host, port, out_json):
 
 def parse_testssl(text, port, version):
     """Findings for testssl entries LOW and above. Tolerates an array testssl never closed (it was stopped)."""
-    text = (text or "").strip()
-    if not text:
-        return []
-    try:
-        items = json.loads(text)
-    except ValueError:
-        cut = text.rstrip().rstrip(",")
-        end = cut.rfind("}")
-        try:
-            items = json.loads(cut[:end + 1] + "]") if end > 0 else []
-        except ValueError:
-            items = []
     out = []
-    for it in items if isinstance(items, list) else []:
-        if not isinstance(it, dict):
-            continue
+    for it in _entries(text):
         sev = _SEVERITY.get(str(it.get("severity", "")).upper())
         rid = _clip(it.get("id"), 80)
         if not sev or not rid:
@@ -206,6 +198,35 @@ def parse_testssl(text, port, version):
     return out
 
 
+_HANDSHAKE_IDS = {"service", "SSLv2", "SSLv3", "TLS1", "TLS1_1", "TLS1_2", "TLS1_3", "cert_commonName", "cert"}
+
+
+def _entries(text):
+    text = (text or "").strip()
+    try:
+        items = json.loads(text)
+    except ValueError:
+        cut = text.rstrip().rstrip(",")
+        end = cut.rfind("}")
+        try:
+            items = json.loads(cut[:end + 1] + "]") if end > 0 else []
+        except ValueError:
+            items = []
+    return [i for i in items if isinstance(i, dict)] if isinstance(items, list) else []
+
+
+def testssl_state(text, rc):
+    """("ok", True) when testssl really talked TLS to the address; else ("failed", sentence). testssl writes a
+    FATAL `scanProblem` entry and exits 242–255 when it can't connect or hits an error (final review C1)."""
+    items = _entries(text)
+    if rc is not None and rc >= 242 or any(str(i.get("severity", "")).upper() == "FATAL" or i.get("id") == "scanProblem"
+                                           for i in items):
+        return "failed", "the TLS scanner couldn't complete its checks (no TLS handshake, or an error)"
+    if not any(str(i.get("id")) in _HANDSHAKE_IDS for i in items):
+        return "failed", "the TLS scanner didn't complete a TLS handshake with the address"
+    return "ok", True
+
+
 def exit_sentence(tool, code):
     if tool == "naabu":
         return "the port scanner stopped with an error"
@@ -213,14 +234,16 @@ def exit_sentence(tool, code):
 
 
 # ── basic TLS: our own, always with SNI, nothing but normal handshakes and one GET ──────────────────────
-_VERSIONS = [("TLSv1", "tls10", "medium"), ("TLSv1_1", "tls11", "medium")]
+_VERSIONS = [("TLSv1", "tls10", "medium", "TLS 1.0"), ("TLSv1_1", "tls11", "medium", "TLS 1.1")]
 
 
-def _handshake(address, host, port, timeout, minimum=None, maximum=None, verify=True):
+def _handshake(address, host, port, timeout, minimum=None, maximum=None, verify=True, legacy=False):
     import warnings
     ctx = ssl.create_default_context()
     if not verify:
         ctx.check_hostname, ctx.verify_mode = False, ssl.CERT_NONE
+    if legacy:
+        ctx.set_ciphers("DEFAULT:@SECLEVEL=0")       # OpenSSL 3 refuses TLS 1.0/1.1 at the default level
     with warnings.catch_warnings():               # probing TLS 1.0/1.1 on purpose: is the server still offering them
         warnings.simplefilter("ignore", DeprecationWarning)
         if minimum is not None:
@@ -235,15 +258,36 @@ def _handshake(address, host, port, timeout, minimum=None, maximum=None, verify=
         raise
 
 
+def _old_versions(address, host, port, timeout):
+    """Which of TLS 1.0/1.1 the server still accepts (always with SNI)."""
+    found = []
+    for name, rule, sev, words in _VERSIONS:
+        v = getattr(ssl.TLSVersion, name, None)
+        if v is None:
+            continue
+        try:
+            _handshake(address, host, port, timeout, minimum=v, maximum=v, verify=False, legacy=True).close()
+            found.append((rule, sev, words))
+        except (ssl.SSLError, OSError, ValueError):
+            pass
+    return found
+
+
 def tls_basic(address, host, port, version, timeout=10):
     """(findings, reachable) for a DNS-proved address: what a browser would see for `host`. Every connection
-    sends SNI = host; no probes, no handshake without the name (plan 2C-1 R2-H6)."""
+    sends SNI = host; no probes, no handshake without the name (plan 2C-1 R2-H6). Raises ScanFailed when no
+    TLS conversation happened at all: a closed port, silence, or no handshake in any version (final review
+    I4) — never a clean result."""
     port = port or 443
     findings = []
 
     def add(rule, sev, title, evidence, description):
         findings.append(_finding("web.tls", f"tlsbasic:{rule}", sev, title, description, evidence, port,
                                  "orchestratia", version))
+
+    def add_old(found):
+        for rule, sev, words in found:
+            add(rule, sev, f"{words} is offered", words, "Old TLS versions are deprecated; offer only TLS 1.2 and 1.3.")
     try:
         s = _handshake(address, host, port, timeout)
         trusted = True
@@ -261,15 +305,20 @@ def tls_basic(address, host, port, version, timeout=10):
         try:
             s = _handshake(address, host, port, timeout, verify=False)
         except (ssl.SSLError, OSError):
-            return findings, True
+            raise ScanFailed(f"no TLS handshake completed on port {port}") from None
     except ConnectionRefusedError:
-        return [], True
+        raise ScanFailed(f"nothing accepted a connection on port {port}") from None
     except (socket.timeout, TimeoutError):
-        return [], False
+        raise ScanFailed(f"the address didn't answer on port {port}") from None
     except (ssl.SSLError, OSError):
-        return [], True
+        old = _old_versions(address, host, port, timeout)
+        if not old:
+            raise ScanFailed(f"no TLS handshake completed on port {port}") from None
+        add("no-tls12", "high", "TLS 1.2 or newer isn't offered", ", ".join(w for _, _, w in old),
+            "Enable TLS 1.2 and 1.3.")
+        add_old(old)
+        return findings, True
     try:
-        der = s.getpeercert(binary_form=True)
         proto = s.version() or ""
         if trusted:
             info = s.getpeercert()
@@ -287,28 +336,16 @@ def tls_basic(address, host, port, version, timeout=10):
                 if not chunk:
                     break
                 head += chunk
-            if b"strict-transport-security" not in head.lower():
+            if head.startswith(b"HTTP/") and b"strict-transport-security" not in head.lower():
                 add("no-hsts", "low", "No HSTS header", "Strict-Transport-Security is missing",
                     "Send Strict-Transport-Security so browsers always use HTTPS.")
         except OSError:
             pass
         if proto not in ("TLSv1.2", "TLSv1.3"):
-            add("no-tls12", "high", "TLS 1.2 or newer isn't offered", proto or "unknown",
-                "Enable TLS 1.2 and 1.3.")
+            add("no-tls12", "high", "TLS 1.2 or newer isn't offered", proto or "unknown", "Enable TLS 1.2 and 1.3.")
     finally:
         s.close()
-    _ = der
-    for name, rule, sev in _VERSIONS:
-        v = getattr(ssl.TLSVersion, name, None)
-        if v is None:
-            continue
-        try:
-            t = _handshake(address, host, port, timeout, minimum=v, maximum=v, verify=False)
-            t.close()
-            add(rule, sev, f"{name.replace('_', '.').replace('TLSv1', 'TLS 1.0').replace('TLS 1.0.1', 'TLS 1.1')} is offered",
-                name, "Old TLS versions are deprecated; offer only TLS 1.2 and 1.3.")
-        except (ssl.SSLError, OSError, ValueError):
-            pass                                    # refused, or this runner's OpenSSL can't speak it
+    add_old(_old_versions(address, host, port, timeout))
     return findings, True
 
 

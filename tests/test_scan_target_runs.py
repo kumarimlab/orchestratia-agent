@@ -158,8 +158,61 @@ def test_stream_with_deadline_marks_partial(tmp_path):
     script = tmp_path / "slow.sh"
     script.write_text('#!/bin/sh\necho \'{"ip":"93.184.215.14","port":22}\'\nsleep 30\necho \'{"ip":"93.184.215.14","port":80}\'\n')
     script.chmod(0o755)
-    lines, timed_out = ts.stream_with_deadline([str(script)], time.monotonic() + 1.5, env={})
+    lines, timed_out, rc = ts.stream_with_deadline([str(script)], time.monotonic() + 1.5, env={})
     assert timed_out and any('"port":22' in x for x in lines) and not any('"port":80' in x for x in lines)
+
+
+def test_stream_returns_the_exit_code(tmp_path):
+    script = tmp_path / "bad.sh"
+    script.write_text("#!/bin/sh\nexit 3\n")
+    script.chmod(0o755)
+    lines, timed_out, rc = ts.stream_with_deadline([str(script)], time.monotonic() + 5, env={})
+    assert rc == 3 and not timed_out
+
+
+# ── C1: a failed scanner is never a clean "done" ───────────────────────────────
+def _hdr(scan, mode="full"):
+    return {"scan_id": scan, "target": {"address": "93.184.215.14", "host": "93.184.215.14", "port": None},
+            "limits": {"rate": 300, "ports": "top1000"}, "scan": {"tls_mode": mode, "public": True},
+            "tools": {"naabu": "/bin/true", "testssl": "/bin/true"}, "known": []}
+
+
+def _end(capsys):
+    return [json.loads(x) for x in capsys.readouterr().out.splitlines()][-1]
+
+
+def test_naabu_crash_fails_the_run(monkeypatch, capsys):
+    monkeypatch.setattr(shim, "_pinning_enforced", lambda family: True)
+    # the shim imports its own copy of target_scans (installed layout): patch that one
+    monkeypatch.setattr(shim.target_scans, "stream_with_deadline", lambda argv, deadline, env, grace=10: ([], False, 1))
+    monkeypatch.setattr(shim.target_scans, "reachable_by_refusal", lambda a, **k: True)   # a live host RSTs port 1
+    shim.ended = False
+    with pytest.raises(shim.Done):
+        shim.target_main(_hdr("net.ports"), catalog.get("net.ports"))
+    end = _end(capsys)
+    assert end["status"] == "failed" and end["error"] == ts.exit_sentence("naabu", 1)
+
+
+def test_testssl_fatal_fails_the_run(monkeypatch, capsys, tmp_path):
+    monkeypatch.setattr(shim, "_pinning_enforced", lambda family: True)
+    fatal = [{"id": "scanProblem", "ip": "x", "port": "443", "severity": "FATAL", "finding": "Can't connect"}]
+
+    def fake(argv, deadline, env, grace=10):
+        with open(argv[argv.index("--jsonfile") + 1], "w") as fh:
+            json.dump(fatal, fh)
+        return [], False, 0
+    monkeypatch.setattr(shim.target_scans, "stream_with_deadline", fake)
+    shim.ended = False
+    with pytest.raises(shim.Done):
+        shim.target_main(_hdr("web.tls"), catalog.get("web.tls"))
+    assert _end(capsys)["status"] == "failed"
+
+
+def test_testssl_reachable_needs_a_handshake():
+    assert ts.testssl_state(json.dumps([{"id": "scanProblem", "severity": "FATAL"}]), 0)[0] == "failed"
+    assert ts.testssl_state(json.dumps([{"id": "service", "severity": "INFO", "finding": "HTTP"}]), 0) == ("ok", True)
+    assert ts.testssl_state("", 0)[0] == "failed"
+    assert ts.testssl_state(json.dumps([{"id": "service", "severity": "INFO"}]), 245)[0] == "failed"
 
 
 # ── basic TLS: every ClientHello carries the SNI (§6.5 recording test) ─────────
@@ -214,13 +267,69 @@ def test_basic_tls_always_sends_sni_and_reports(tls_server):
         assert rn.validate_finding(x) is not None
 
 
-def test_basic_tls_unreachable():
+def test_basic_tls_refused_is_a_failure_not_clean():
     s = socket.socket()
     s.bind(("127.0.0.1", 0))
     port = s.getsockname()[1]
     s.close()                                                     # nothing listens: refused
-    f, reachable = ts.tls_basic("127.0.0.1", "qa.example.com", port, version="orchestratia", timeout=2)
-    assert f == [] and reachable is True                          # refused = the address answered
+    with pytest.raises(ts.ScanFailed):
+        ts.tls_basic("127.0.0.1", "qa.example.com", port, version="orchestratia", timeout=2)
+
+
+def test_basic_tls_not_tls_is_a_failure(tmp_path):
+    srv = socket.socket()
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(4)
+
+    def loop():
+        for _ in range(8):
+            try:
+                c, _ = srv.accept()
+                c.sendall(b"SSH-2.0-OpenSSH_9\r\n")
+                c.close()
+            except OSError:
+                return
+    threading.Thread(target=loop, daemon=True).start()
+    with pytest.raises(ts.ScanFailed):
+        ts.tls_basic("127.0.0.1", "qa.example.com", srv.getsockname()[1], version="orchestratia", timeout=2)
+    srv.close()
+
+
+def test_basic_tls_old_only_server_reports_no_tls12(tmp_path):
+    key, crt = tmp_path / "k.pem", tmp_path / "c.pem"
+    subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", str(key), "-out", str(crt),
+                    "-days", "1", "-subj", "/CN=qa.example.com"], check=True, capture_output=True)
+    import warnings
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.load_cert_chain(str(crt), str(key))
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", DeprecationWarning)
+        ctx.minimum_version = ctx.maximum_version = ssl.TLSVersion.TLSv1
+    ctx.set_ciphers("DEFAULT:@SECLEVEL=0")
+    srv = socket.socket()
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(8)
+
+    def loop():
+        for _ in range(12):
+            try:
+                c, _ = srv.accept()
+            except OSError:
+                return
+            try:
+                with ctx.wrap_socket(c, server_side=True) as s:
+                    s.settimeout(1)
+                    try:
+                        s.recv(10)
+                    except OSError:
+                        pass
+            except (ssl.SSLError, OSError):
+                pass
+    threading.Thread(target=loop, daemon=True).start()
+    f, reachable = ts.tls_basic("127.0.0.1", "qa.example.com", srv.getsockname()[1], version="orchestratia", timeout=3)
+    rules = {x["rule_id"] for x in f}
+    assert reachable and "tlsbasic:no-tls12" in rules and "tlsbasic:tls10" in rules, rules
+    srv.close()
 
 
 # ── the runner's target path: slot, ack (with a resolved address), findings, complete ─────────────────────
@@ -259,6 +368,9 @@ def _runner(monkeypatch, tmp_path, lines, posted, launched):
         return _proc(lines)
     monkeypatch.setattr(netpolicy, "is_local", lambda a: False)
     monkeypatch.setattr(sandbox, "private_allowed", lambda: True)
+    (tmp_path / "shim.py").write_text("")                    # an installed pack whose files pass the check
+    monkeypatch.setattr(rn.pack, "tool_paths", lambda: {"naabu": "/opt/naabu", "testssl": "/opt/testssl/testssl.sh"})
+    monkeypatch.setattr(rn.pack, "integrity_problem", lambda *a, **k: None)
     rn._SWEEP_DONE.set()
     return rn.ScanRunner(Hub(), tc=None, launch=fake_launch, support=lambda: (True, "ok"),
                          stop=lambda rid: asyncio.sleep(0, True), sessions=lambda sid: None, runner_dir=str(tmp_path))
@@ -304,8 +416,8 @@ def test_runner_refuses_a_stale_run_after_acking(monkeypatch, tmp_path):
            "target": {"address": "93.184.215.14", "host": "93.184.215.14", "port": None},
            "limits": {"rate": 300, "ports": "top1000"}, "scan": {"tls_mode": "full", "public": True}}
     asyncio.run(r.handle(msg))
-    done = [b for p, b in posted if p.endswith("/complete")][0]
-    assert done["status"] == "failed" and "again" in done["error"] and not launched
+    assert posted[0][0].endswith("/ack") and "again" in posted[0][1]["refused"] and not launched
+    assert not any(p.endswith("/complete") for p, _ in posted)          # the hub failed it from the ack
 
 
 def test_runner_refuses_private_without_the_opt_in(monkeypatch, tmp_path):
@@ -316,5 +428,60 @@ def test_runner_refuses_private_without_the_opt_in(monkeypatch, tmp_path):
            "target": {"address": "10.0.4.17", "host": "10.0.4.17", "port": None},
            "limits": {"rate": 300, "ports": "top1000"}, "scan": {"tls_mode": "full", "public": False}}
     asyncio.run(r.handle(msg))
-    done = [b for p, b in posted if p.endswith("/complete")][0]
-    assert done["status"] == "failed" and "allow-private" in done["error"] and not launched
+    assert posted[0][0].endswith("/ack") and "allow-private" in posted[0][1]["refused"] and not launched
+
+
+# ── I2/I3/I6: keepalives, refusal reasons, the pack check ─────────────────────
+def test_long_target_scan_sends_keepalives(monkeypatch, tmp_path):
+    posted, launched, sent = [], [], []
+
+    class SlowProc:
+        def __init__(self):
+            self.stdout = asyncio.StreamReader()
+            self.stdin, self.returncode = _Stdin(), 0
+
+            async def feed():
+                await asyncio.sleep(0.35)
+                self.stdout.feed_data((json.dumps({"type": "end", "status": "done", "error": None}) + "\n").encode())
+                self.stdout.feed_eof()
+            asyncio.ensure_future(feed())
+
+        async def wait(self):
+            return 0
+    r = _runner(monkeypatch, tmp_path, [], posted, launched)
+
+    async def fake_launch(argv):
+        return SlowProc()
+
+    async def send(msg):
+        sent.append(msg)
+    r.launch, r.send, r.keepalive_s = fake_launch, send, 0.1
+    msg = {"type": "scan_run", "run_id": RID, "scan_id": "net.ports", "dispatched_at": time.time(),
+           "target": {"address": "93.184.215.14", "host": "93.184.215.14", "port": None},
+           "limits": {"rate": 300, "ports": "top1000"}, "scan": {"tls_mode": "full", "public": True}}
+    asyncio.run(r.handle(msg))
+    assert sum(1 for m in sent if m.get("type") == "scan_progress") >= 3, sent
+
+
+def test_refusal_reason_goes_in_the_ack(monkeypatch, tmp_path):
+    posted, launched = [], []
+    r = _runner(monkeypatch, tmp_path, SCAN_LINES, posted, launched)
+    monkeypatch.setattr(netpolicy, "resolve_private", lambda host: (None, "db.internal resolves to 8.8.8.8, which a private target can't use"))
+    msg = {"type": "scan_run", "run_id": RID, "scan_id": "web.tls", "dispatched_at": time.time(),
+           "target": {"address": None, "host": "db.internal", "port": 443},
+           "limits": {"rate": 300, "ports": "top1000"}, "scan": {"tls_mode": "full", "public": False}}
+    asyncio.run(r.handle(msg))
+    assert posted[0][0].endswith("/ack") and "8.8.8.8" in posted[0][1].get("refused", ""), posted
+    assert not launched
+
+
+def test_target_scan_checks_the_pack(monkeypatch, tmp_path):
+    posted, launched = [], []
+    r = _runner(monkeypatch, tmp_path, SCAN_LINES, posted, launched)
+    monkeypatch.setattr(rn.pack, "integrity_problem", lambda *a, **k: "/opt/orchestratia/scanners/naabu is writable by group or others")
+    monkeypatch.setattr(rn.pack, "tool_paths", lambda: {"naabu": "/opt/naabu"})
+    msg = {"type": "scan_run", "run_id": RID, "scan_id": "net.ports", "dispatched_at": time.time(),
+           "target": {"address": "93.184.215.14", "host": "93.184.215.14", "port": None},
+           "limits": {"rate": 300, "ports": "top1000"}, "scan": {"tls_mode": "full", "public": True}}
+    asyncio.run(r.handle(msg))
+    assert not launched and "root-owned" in posted[0][1].get("refused", "") + str([b for p, b in posted if p.endswith("/complete")]), posted

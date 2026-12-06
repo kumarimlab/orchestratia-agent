@@ -621,6 +621,23 @@ class ScanRunner:
                    "sudo orchestratia scanners install --allow-private")
         if why is None and await asyncio.to_thread(netpolicy.is_local, address):
             why = "that address belongs to this runner; use a runner-local target"
+        if why is None:
+            # the pack check code scans and target.verify make before every launch, here too (final review I6):
+            # the tool itself (naabu, or the testssl tree) must be root-owned and protected
+            tool = None if (spec.id == "web.tls" and (msg.get("scan") or {}).get("tls_mode") != "full") \
+                else pack.tool_paths().get(spec.tool)
+            if not os.path.isfile(os.path.join(self.runner_dir, "shim.py")):
+                why = "the scanner pack isn't installed on this server"
+            elif spec.id == "net.ports" or tool is not None or (msg.get("scan") or {}).get("tls_mode") == "full":
+                if tool is None:
+                    why = f"{spec.tool} isn't installed on this server; its owner runs sudo orchestratia scanners install"
+                else:
+                    bad = await asyncio.to_thread(pack.integrity_problem, self.runner_dir, [tool], None, self.trusted_uids)
+                    if bad:
+                        log.error(f"scan {rid}: scanner pack integrity check failed: {bad}")
+                        why = "the scanner pack's files aren't root-owned and protected on this server"
+        if why is not None and not ack:
+            ack = {"refused": why[:200]}               # the hub fails the run with the real reason (final review I3)
         meta, status = None, "failed"
         await _SWEEP_DONE.wait()
         async with self._other:
@@ -631,6 +648,8 @@ class ScanRunner:
             except Exception:
                 log.exception(f"scan {rid}: ack failed")
                 return
+            if "refused" in ack:
+                return                                  # the hub failed the run with our reason
             if why is None:
                 why = times_problem(msg)                # waited for the slot: check again
             if why is None:
@@ -647,6 +666,8 @@ class ScanRunner:
                        "scan": msg.get("scan") if isinstance(msg.get("scan"), dict) else {},
                        "tools": pack.tool_paths(), "known": []}
                 box = {}
+                state = {"phase": "scanning", "message": f"running {spec.id} in the sandbox"}
+                keepalive = asyncio.ensure_future(self._keepalive(rid, state))   # long scans (final review I2)
                 try:
                     status, why, meta = await asyncio.wait_for(self._run_network(rid, spec, hdr, address, box),
                                                                spec.timeout_s + self.run_grace)
@@ -657,6 +678,9 @@ class ScanRunner:
                 except Exception as e:
                     log.exception(f"scan {rid} failed")
                     status, why, meta = "failed", _plain_error(e), box.get("meta")
+                finally:
+                    keepalive.cancel()
+                    await asyncio.gather(keepalive, return_exceptions=True)
         try:
             stopped = await self.stop(rid) is not False
         except Exception:

@@ -628,8 +628,10 @@ def target_main(hdr, spec):
         binary = hdr["tools"].get("naabu")
         if not binary or not os.path.isfile(binary):
             end("failed", "naabu is not installed on this runner", known)
-        lines, timed_out = target_scans.stream_with_deadline(target_scans.naabu_argv(binary, address, limits),
-                                                             deadline, env)
+        lines, timed_out, rc = target_scans.stream_with_deadline(target_scans.naabu_argv(binary, address, limits),
+                                                                 deadline, env)
+        if rc != 0 and not timed_out:
+            end("failed", target_scans.exit_sentence("naabu", rc), known)   # a crash is never "nothing open"
         ports = {p for p in (target_scans.parse_naabu_line(x, address) for x in lines) if p}
         reachable = bool(ports) or target_scans.reachable_by_refusal(address)
         findings = target_scans.port_findings(ports, public, "2.7.0")
@@ -639,22 +641,28 @@ def target_main(hdr, spec):
     else:
         mode = opts.get("tls_mode") if opts.get("tls_mode") in ("basic", "full") else "basic"
         if mode == "basic":
-            findings, reachable = target_scans.tls_basic(address, host, port, catalog.CATALOG_VERSION)
+            try:
+                findings, reachable = target_scans.tls_basic(address, host, port, catalog.CATALOG_VERSION)
+            except target_scans.ScanFailed as e:
+                end("failed", str(e), known)
             timed_out, tool_version = False, "orchestratia tls-basic"
         else:
             script = hdr["tools"].get("testssl")
             if not script or not os.path.isfile(script):
                 end("failed", "testssl.sh is not installed on this runner", known)
             out = os.path.join(work, "testssl.json")
-            _, timed_out = target_scans.stream_with_deadline(
+            _, timed_out, rc = target_scans.stream_with_deadline(
                 target_scans.testssl_argv(script, address, host, port, out), deadline, env)
             try:
                 with open(out, encoding="utf-8", errors="replace") as fh:
                     text = fh.read(8 * 1024 * 1024)
             except OSError:
                 text = ""
+            state, why = target_scans.testssl_state(text, None if timed_out else rc)
+            if state != "ok" and not (timed_out and text.strip()):
+                end("failed", why, known)
             findings = target_scans.parse_testssl(text, port or 443, "3.2.5")
-            reachable = bool(text.strip())
+            reachable = state == "ok"
             tool_version = "testssl.sh 3.2.5"
         scope = {"mode": "tool", "history": False, "reachable": bool(reachable) and not timed_out}
     emit({"type": "meta", "tool_version": tool_version, "data_as_of": None, "manifests_scanned": [], "scope": scope})

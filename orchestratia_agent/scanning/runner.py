@@ -777,7 +777,7 @@ class ScanRunner:
         except asyncio.TimeoutError:
             pass
         if via_launcher and not any_output:
-            why = await self._launcher_failure(proc.returncode)
+            why = await self._launcher_failure(proc.returncode, network=address is not None)
             if why:
                 return "failed", why, box.get("meta")
         if end is None:
@@ -787,12 +787,16 @@ class ScanRunner:
         return status, (str(error) if error is not None else None), box.get("meta")
 
     @staticmethod
-    async def _launcher_failure(rc):
+    async def _launcher_failure(rc, network=False):
         """Why the root launcher (run through sudo) never started the sandbox, or None. 64/77 are the
-        launcher's own refusals; sudo itself exits 1, so rc 1 is blamed on it only while sudo -l agrees."""
+        launcher's own refusals (a network scan's 77 may be a widened parent slice, which this daemon can
+        read itself); sudo itself exits 1, so rc 1 is blamed on it only while sudo -l agrees."""
         if rc == launch_codes.EX_USAGE:
             return LAUNCHER_REFUSED
         if rc == launch_codes.EX_UNSAFE:
+            widened = await asyncio.to_thread(sandbox.parent_slice_allow) if network else ""
+            if widened:
+                return f"a parent slice allows extra addresses ({widened[:120]}); network scans refuse to run"
             return LAUNCHER_UNSAFE
         if rc == 1:
             ok_, why = await asyncio.to_thread(sandbox.launcher_ok, fresh=True)   # never the cached answer

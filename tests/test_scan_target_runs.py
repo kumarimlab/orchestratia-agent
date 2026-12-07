@@ -98,6 +98,22 @@ def test_network_refusal_needs_allow_private_for_private_addresses(monkeypatch, 
     assert sandbox.network_refusal(catalog.get("target.verify"), "10.0.4.17") is not None   # verify: global only
 
 
+@pytest.mark.skipif(not (os.path.exists(sandbox.SYSTEMCTL) and os.path.isdir("/run/systemd/system")),
+                    reason="needs a systemd-booted machine")
+def test_parent_slice_allow_reads_the_root_slice_for_real():
+    # `-.slice` must reach systemctl as a unit, not an option: on prod every launch refused with "unknown"
+    assert sandbox.parent_slice_allow() != "unknown"
+
+
+def test_launcher_refusal_names_a_widened_parent_slice(monkeypatch):
+    monkeypatch.setattr(sandbox, "parent_slice_allow", lambda: "unknown")
+    why = asyncio.run(rn.ScanRunner._launcher_failure(77, network=True))
+    assert "parent slice" in why and "unknown" in why
+    assert asyncio.run(rn.ScanRunner._launcher_failure(77)) == rn.LAUNCHER_UNSAFE
+    monkeypatch.setattr(sandbox, "parent_slice_allow", lambda: "")
+    assert asyncio.run(rn.ScanRunner._launcher_failure(77, network=True)) == rn.LAUNCHER_UNSAFE
+
+
 # ── naabu output ───────────────────────────────────────────────────────────────
 def test_port_findings():
     lines = [json.dumps({"ip": "93.184.215.14", "port": p, "protocol": "tcp"}) for p in (22, 443, 6379)] + ["garbage", "{}"]

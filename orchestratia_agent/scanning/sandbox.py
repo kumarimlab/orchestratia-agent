@@ -217,7 +217,7 @@ def parent_slice_allow():
     out = []
     for sl in ("-.slice", "system.slice"):
         try:
-            r = subprocess.run([SYSTEMCTL, "show", "-p", "IPAddressAllow", "--value", sl], capture_output=True,
+            r = subprocess.run([SYSTEMCTL, "show", "-p", "IPAddressAllow", "--value", "--", sl], capture_output=True,
                                text=True, timeout=10, env={"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LANG": "C.UTF-8"})
         except (OSError, subprocess.SubprocessError):
             return "unknown"

@@ -344,3 +344,330 @@ def test_parse_visited_masks_and_caps(monkeypatch):
     monkeypatch.setattr(ws, "MAX_VISITED", 0)
     assert ws.parse_visited(tree, ORIGIN) is None
     assert ws.parse_visited(":::not yaml", ORIGIN) in (None, [])
+
+
+# ── Task 7: running ZAP in the sandbox; the web slot; the basic-TLS deadline ──────────────────────────────────
+import asyncio  # noqa: E402
+import socket  # noqa: E402
+import ssl  # noqa: E402
+import subprocess  # noqa: E402
+import threading  # noqa: E402
+import time  # noqa: E402
+
+from orchestratia_agent.scanning import netpolicy, shim  # noqa: E402
+from orchestratia_agent.scanning import runner as rn  # noqa: E402
+from orchestratia_agent.scanning import target_scans as ts  # noqa: E402
+
+RID = "11111111-2222-3333-4444-555555555555"
+WEB = {"mode": "passive", "origin": "https://qa.example.com", "start": "https://qa.example.com/"}
+
+
+def _whdr(scan="web.passive", web=None, tools=None):
+    return {"scan_id": scan, "target": {"address": "93.184.215.14", "host": "qa.example.com", "port": None},
+            "limits": {"rate": 20}, "scan": {"public": True}, "web": web or dict(WEB),
+            "tools": tools if tools is not None else {"zap": "/bin/true", "jre": "/bin/true"}, "known": []}
+
+
+def _end_line(capsys):
+    lines = [json.loads(x) for x in capsys.readouterr().out.splitlines()]
+    return lines, lines[-1]
+
+
+def _fake_zap(rc=0, report=True, sites=True, sleep_out=False, report_text=None):
+    def run(argv, deadline, env, log_path, grace=10):
+        work = os.path.dirname(argv[argv.index("-autorun") + 1])
+        if sleep_out:
+            return True, None
+        if report:
+            with open(os.path.join(work, "report.json"), "w") as f:
+                f.write(report_text if report_text is not None else open(os.path.join(FIX, "zap-report.json")).read())
+        if sites:
+            with open(os.path.join(work, "sites.yaml"), "w") as f:
+                f.write(open(os.path.join(FIX, "zap-sites.yaml")).read()
+                        .replace("http://qa.example.test:18080", "https://qa.example.com"))
+        return False, rc
+    return run
+
+
+@pytest.fixture
+def web_env(monkeypatch, tmp_path):
+    monkeypatch.setattr(shim, "_pinning_enforced", lambda family: True)
+    monkeypatch.setattr(shim, "_preflight", lambda *a, **k: True)
+    monkeypatch.setenv("TMPDIR", str(tmp_path))
+    monkeypatch.setattr(shim.sandbox, "attack_allowed", lambda: True)
+    shim.ended = False
+    return tmp_path
+
+
+def _report_for_origin():
+    return open(os.path.join(FIX, "zap-report.json")).read().replace("http://qa.example.test:18080", "https://qa.example.com")
+
+
+def test_web_main_done(web_env, monkeypatch, capsys):
+    monkeypatch.setattr(shim.target_scans, "run_to_deadline", _fake_zap(report_text=_report_for_origin()))
+    with pytest.raises(shim.Done):
+        shim.web_main(_whdr(), catalog.get("web.passive"))
+    lines, end = _end_line(capsys)
+    meta = [x for x in lines if x["type"] == "meta"][0]
+    assert end["status"] == "done", end
+    assert meta["tool_version"] == "zap 2.17.1" and meta["scope"]["reachable"] is True
+    assert "/a/{n}" in meta["scope"]["visited"] and meta["scope"]["capped"] == []
+    finds = [x["finding"] for x in lines if x["type"] == "finding"]
+    assert finds and all(f["location"]["kind"] == "url" for f in finds)
+
+
+@pytest.mark.parametrize("fake,why", [(dict(rc=1), "ZAP stopped with an error"),
+                                      (dict(sleep_out=True), "ran out of time"),
+                                      (dict(report=False), "report was missing")])
+def test_web_main_failures_are_never_done(web_env, monkeypatch, capsys, fake, why):
+    monkeypatch.setattr(shim.target_scans, "run_to_deadline", _fake_zap(**fake))
+    with pytest.raises(shim.Done):
+        shim.web_main(_whdr(), catalog.get("web.passive"))
+    _, end = _end_line(capsys)
+    assert end["status"] == "failed" and why in end["error"], end
+
+
+def test_web_main_exit_2_is_warnings_not_failure(web_env, monkeypatch, capsys):
+    monkeypatch.setattr(shim.target_scans, "run_to_deadline", _fake_zap(rc=2, report_text=_report_for_origin()))
+    with pytest.raises(shim.Done):
+        shim.web_main(_whdr(), catalog.get("web.passive"))
+    assert _end_line(capsys)[1]["status"] == "done"
+
+
+def test_web_main_refusals(web_env, monkeypatch, capsys):
+    monkeypatch.setattr(shim.target_scans, "run_to_deadline", _fake_zap())
+    cases = [(_whdr(web={"mode": "passive", "origin": "https://evil.example", "start": "https://evil.example/"}),
+              "web.passive", "web address"),
+             (_whdr(web={**WEB, "mode": "active"}), "web.passive", "web address"),     # mode must match the scan
+             (_whdr(tools={}), "web.passive", "ZAP isn't installed")]
+    for hdr, scan, why in cases:
+        shim.ended = False
+        with pytest.raises(shim.Done):
+            shim.web_main(hdr, catalog.get(scan))
+        _, end = _end_line(capsys)
+        assert end["status"] == "failed" and why in end["error"], (why, end)
+    monkeypatch.setattr(shim.sandbox, "attack_allowed", lambda: False)
+    shim.ended = False
+    with pytest.raises(shim.Done):
+        shim.web_main(_whdr("web.active", web={**WEB, "mode": "active"}), catalog.get("web.active"))
+    _, end = _end_line(capsys)
+    assert end["status"] == "failed" and "attack" in end["error"]
+    monkeypatch.setattr(shim, "_preflight", lambda *a, **k: False)
+    shim.ended = False
+    with pytest.raises(shim.Done):
+        shim.web_main(_whdr(), catalog.get("web.passive"))
+    _, end = _end_line(capsys)
+    assert end["status"] == "failed" and "didn't answer" in end["error"]
+
+
+def test_web_main_writes_the_hosts_file_and_plan(web_env, monkeypatch, capsys):
+    seen = {}
+
+    def run(argv, deadline, env, log_path, grace=10):
+        work = os.path.dirname(argv[argv.index("-autorun") + 1])
+        seen["hosts"] = open(os.path.join(work, "hosts")).read()
+        seen["plan"] = json.loads(open(argv[argv.index("-autorun") + 1]).read())
+        seen["argv"] = argv
+        seen["log"] = log_path
+        return _fake_zap(report_text=_report_for_origin())(argv, deadline, env, log_path)
+    monkeypatch.setattr(shim.target_scans, "run_to_deadline", run)
+    with pytest.raises(shim.Done):
+        shim.web_main(_whdr(), catalog.get("web.passive"))
+    assert seen["hosts"] == "93.184.215.14 qa.example.com\n"
+    assert not any(j["type"] == "activeScan" for j in seen["plan"]["jobs"])
+    assert "network.ratelimit.rules.rule(0).reqsPerSec=20" in seen["argv"]
+    assert os.path.dirname(seen["log"]) == os.path.dirname(seen["argv"][seen["argv"].index("-autorun") + 1])
+
+
+def test_run_to_deadline_keeps_tool_output_off_stdout(tmp_path, capfd):
+    script = tmp_path / "noisy.sh"
+    script.write_text('#!/bin/sh\necho junk-on-stdout\necho junk-on-stderr >&2\nexit 2\n')
+    script.chmod(0o755)
+    log = tmp_path / "zap.log"
+    timed_out, rc = ts.run_to_deadline([str(script)], time.monotonic() + 5, {}, str(log))
+    out = capfd.readouterr()
+    assert rc == 2 and not timed_out and "junk" not in out.out and "junk-on-stdout" in log.read_text()
+    slow = tmp_path / "slow.sh"
+    slow.write_text("#!/bin/sh\nsleep 30\n")
+    slow.chmod(0o755)
+    t0 = time.monotonic()
+    timed_out, rc = ts.run_to_deadline([str(slow)], time.monotonic() + 1, {}, str(log), grace=1)
+    assert timed_out and time.monotonic() - t0 < 5
+
+
+def test_clean_header_keeps_web_strings_only():
+    hdr = shim.clean_header({"scan_id": "web.passive", "web": {"mode": "passive", "origin": "https://a.b",
+                                                              "start": "https://a.b/", "x": 1}})
+    assert hdr["web"] == {"mode": "passive", "origin": "https://a.b", "start": "https://a.b/"}
+    assert shim.clean_header({"scan_id": "x", "web": {"origin": 5}})["web"] == {"mode": None, "origin": None, "start": None}
+
+
+def _tls_server(tmp_path, respond=b"HTTP/1.1 500 Oops\r\nContent-Length: 0\r\n\r\n"):
+    key, crt = tmp_path / "k.pem", tmp_path / "c.pem"
+    subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", str(key), "-out", str(crt),
+                    "-days", "1", "-subj", "/CN=self.signed"], check=True, capture_output=True)
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.load_cert_chain(str(crt), str(key))
+    srv = socket.socket()
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(4)
+    sni = []
+
+    def cb(sock, name, c):
+        sni.append(name)
+    ctx.sni_callback = cb
+
+    def loop():
+        for _ in range(4):
+            try:
+                c, _ = srv.accept()
+                s = ctx.wrap_socket(c, server_side=True)
+                s.recv(4096)
+                s.sendall(respond)
+                s.close()
+            except OSError:
+                return
+    threading.Thread(target=loop, daemon=True).start()
+    return srv, sni
+
+
+def test_preflight_ignores_certificates_but_sends_sni(tmp_path):
+    srv, sni = _tls_server(tmp_path)
+    port = srv.getsockname()[1]
+    assert shim._preflight("https", "127.0.0.1", "qa.example.com", port, time.monotonic() + 5) is True
+    assert sni == ["qa.example.com"]
+    srv.close()
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    closed = s.getsockname()[1]
+    s.close()
+    assert shim._preflight("https", "127.0.0.1", "qa.example.com", closed, time.monotonic() + 3) is False
+
+
+def _webrunner(monkeypatch, tmp_path, posted, launched, lines=None, delay=0.0):
+    class Hub:
+        async def post(self, path, body):
+            posted.append((path, body))
+            return 200
+
+    async def fake_launch(argv):
+        launched.append(("start", time.monotonic()))
+        await asyncio.sleep(delay)
+        launched.append(("end", time.monotonic()))
+
+        class P:
+            def __init__(self):
+                self.stdout = asyncio.StreamReader()
+                self.stdout.feed_data(("\n".join(json.dumps(x) for x in (lines or [
+                    {"type": "meta", "tool_version": "zap 2.17.1",
+                     "scope": {"mode": "tool", "history": False, "reachable": True, "visited": ["/a/{n}"], "capped": []}},
+                    {"type": "finding", "finding": {
+                        "scan_id": "web.passive", "rule_id": "zap:10038-1", "severity": "medium", "title": "CSP",
+                        "description": "d", "location": {"kind": "url", "method": "GET", "url": "/a/{n}", "param": ""},
+                        "evidence": "", "references": {"cwe": [], "cve": [], "urls": []}, "tool": "zap",
+                        "tool_version": "zap 2.17.1"}},
+                    {"type": "end", "status": "done", "error": None}])) + "\n").encode())
+                self.stdout.feed_eof()
+
+                class In:
+                    def write(self, b):
+                        posted.append(("stdin", json.loads(b)))
+
+                    async def drain(self):
+                        return None
+
+                    def close(self):
+                        pass
+                self.stdin, self.returncode = In(), 0
+
+            async def wait(self):
+                return 0
+        return P()
+    monkeypatch.setattr(netpolicy, "is_local", lambda a: False)
+    monkeypatch.setattr(sandbox, "private_allowed", lambda: True)
+    monkeypatch.setattr(sandbox, "attack_allowed", lambda: True)
+    monkeypatch.setattr(rn, "_mem_available", lambda: 8 * 2 ** 30)
+    monkeypatch.setattr(rn, "_disk_free", lambda: 50 * 10 ** 9)
+    (tmp_path / "shim.py").write_text("")
+    monkeypatch.setattr(rn.pack, "tool_paths", lambda: {"zap": "/opt/zap/zap-2.17.1.jar", "jre": "/opt/jre/bin/java"})
+    monkeypatch.setattr(rn.pack, "tool_trees", lambda: ["/opt/zap", "/opt/jre"])
+    monkeypatch.setattr(rn.pack, "integrity_problem", lambda *a, **k: None)
+    rn._SWEEP_DONE.set()
+    return rn.ScanRunner(Hub(), tc=None, launch=fake_launch, support=lambda: (True, "ok"),
+                         stop=lambda rid: asyncio.sleep(0, True), sessions=lambda sid: None, runner_dir=str(tmp_path))
+
+
+def _wmsg(scan="web.passive", web=None, rid=RID):
+    return {"type": "scan_run", "run_id": rid, "scan_id": scan, "dispatched_at": time.time(),
+            "target": {"address": "93.184.215.14", "host": "qa.example.com", "port": None},
+            "limits": {"rate": 20}, "scan": {"tls_mode": "basic", "public": True},
+            "web": web or dict(WEB, mode="active" if scan == "web.active" else "passive")}
+
+
+def test_runner_web_path(monkeypatch, tmp_path):
+    posted, launched = [], []
+    r = _webrunner(monkeypatch, tmp_path, posted, launched)
+    asyncio.run(r.handle(_wmsg()))
+    assert posted[0][0].endswith("/ack") and posted[0][1] == {}
+    hdr = [b for p, b in posted if p == "stdin"][0]
+    assert hdr["web"] == WEB and hdr["tools"]["zap"].endswith(".jar") and hdr["tools"]["jre"].endswith("/java")
+    assert any(p.endswith("/findings") for p, _ in posted)
+    done = [b for p, b in posted if p.endswith("/complete")][0]
+    assert done["status"] == "done" and done["scope"]["visited"] == ["/a/{n}"] and done["scope"]["capped"] == []
+
+
+@pytest.mark.parametrize("patch,why", [
+    (("attack_allowed", False), "allow attack"),
+    (("_mem_available", 1 * 2 ** 30), "2.5 GB of free memory"),
+    (("_disk_free", 10 ** 9), "5 GB of free disk"),
+])
+def test_runner_web_refusals(monkeypatch, tmp_path, patch, why):
+    posted, launched = [], []
+    r = _webrunner(monkeypatch, tmp_path, posted, launched)
+    name, value = patch
+    monkeypatch.setattr(sandbox if name == "attack_allowed" else rn, name, lambda: value)
+    asyncio.run(r.handle(_wmsg("web.active")))
+    assert posted[0][0].endswith("/ack") and why in posted[0][1].get("refused", ""), posted[0]
+    assert not launched
+
+
+def test_runner_refuses_an_origin_on_another_host(monkeypatch, tmp_path):
+    posted, launched = [], []
+    r = _webrunner(monkeypatch, tmp_path, posted, launched)
+    asyncio.run(r.handle(_wmsg(web={"mode": "passive", "origin": "https://evil.example", "start": "https://evil.example/"})))
+    assert "web address" in posted[0][1].get("refused", "") and not launched
+
+
+def test_runner_one_web_scan_at_a_time(monkeypatch, tmp_path):
+    posted, launched = [], []
+    r = _webrunner(monkeypatch, tmp_path, posted, launched, delay=0.3)
+
+    async def both():
+        await asyncio.gather(r.handle(_wmsg(rid=RID)), r.handle(_wmsg(rid=RID.replace("1", "9"))))
+    asyncio.run(both())
+    kinds = [k for k, _ in launched]
+    assert kinds == ["start", "end", "start", "end"], launched
+
+
+def test_validate_finding_and_scope_for_urls():
+    f = rn.validate_finding({"scan_id": "web.passive", "rule_id": "zap:1", "severity": "low", "title": "t",
+                             "description": "d", "location": {"kind": "url", "method": "get", "url": "/a",
+                                                              "param": "q" * 300},
+                             "evidence": "", "references": {"cwe": [], "cve": [], "urls": []}, "tool": "zap",
+                             "tool_version": "v"})
+    assert f["location"] == {"kind": "url", "method": "GET", "url": "/a", "param": "q" * 128}
+    sc = rn._clean_scope({"mode": "tool", "history": False, "reachable": True, "visited": ["/a", 5], "capped": ["zap:1"]})
+    assert sc["visited"] == ["/a"] and sc["capped"] == ["zap:1"]
+    assert rn._clean_scope({"mode": "tool", "history": False, "visited": ["/x"] * 5001})["visited"] is None
+
+
+def test_basic_tls_has_an_overall_deadline():
+    srv = socket.socket()
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(8)                   # accepts (kernel backlog) and never answers: every handshake waits
+    t0 = time.monotonic()
+    with pytest.raises(ts.ScanFailed):
+        ts.tls_basic("127.0.0.1", "qa.example.com", srv.getsockname()[1], version="orchestratia", timeout=10,
+                     deadline_s=2)
+    assert time.monotonic() - t0 < 4
+    srv.close()

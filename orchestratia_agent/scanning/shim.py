@@ -18,13 +18,14 @@ import sys
 import tarfile
 import tempfile
 import time
+import urllib.parse
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))     # -I drops the script dir
 try:                                                                  # installed layout
-    import catalog, code_agent, masking, netpolicy, parsers, sandbox, target_scans  # noqa: E401
+    import catalog, code_agent, masking, netpolicy, parsers, sandbox, target_scans, web_scans  # noqa: E401
 except ImportError:                                                   # package layout (tests)
     sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
-    from orchestratia_agent.scanning import catalog, code_agent, masking, netpolicy, parsers, sandbox, target_scans  # noqa: E401
+    from orchestratia_agent.scanning import catalog, code_agent, masking, netpolicy, parsers, sandbox, target_scans, web_scans  # noqa: E401
 
 MAX_FINDINGS, HEADER_MAX = 5000, 64 * 1024
 SEVERITY_RANK = {s: i for i, s in enumerate(("critical", "high", "medium", "low", "info"))}
@@ -471,6 +472,12 @@ def _clean_verify(v):
     return {"path": _str_or_none(v.get("path")), "body": _str_or_none(v.get("body"))}
 
 
+def _clean_web(w):
+    """The web scan's mode, origin and start URL (hub plan 2C-2): strings or None, re-checked by web_main."""
+    w = w if isinstance(w, dict) else {}
+    return {k: _str_or_none(w.get(k)) for k in ("mode", "origin", "start")}
+
+
 def clean_header(hdr):
     if not isinstance(hdr, dict):
         return None
@@ -482,7 +489,8 @@ def clean_header(hdr):
             "known": [k for k in known if isinstance(k, str)] if isinstance(known, list) else [],
             "target": _clean_target(hdr.get("target")), "verify": _clean_verify(hdr.get("verify")),
             "limits": hdr.get("limits") if isinstance(hdr.get("limits"), dict) else {},
-            "scan": hdr.get("scan") if isinstance(hdr.get("scan"), dict) else {}}
+            "scan": hdr.get("scan") if isinstance(hdr.get("scan"), dict) else {},
+            "web": _clean_web(hdr.get("web"))}
 
 
 # ── the target ownership check (hub plan 2B, Task 6) ──────────────────────────
@@ -602,9 +610,8 @@ def verify_target(target, verify, schemes=("https", "http"), address_ok=None):
     return out
 
 
-def target_main(hdr, spec):
-    """net.ports and web.tls (plan 2C-1 Task 6): checks first (address, private opt-in, the pinning self-test),
-    then one tool, findings with only the port from the tool, a scope that says what was covered."""
+def _network_checks(hdr):
+    """The address, host and pinning checks every target scan makes first; returns (address, host, port)."""
     known = hdr["known"]
     t = hdr.get("target") or {}
     address, host, port = t.get("address"), t.get("host") or t.get("address"), t.get("port")
@@ -619,6 +626,120 @@ def target_main(hdr, spec):
     family = socket.AF_INET6 if ":" in address else socket.AF_INET
     if not _pinning_enforced(family):
         end("failed", PINNING_OFF, known)
+    return address, host, port
+
+
+PREFLIGHT_S = 10
+
+
+def _preflight(scheme, address, host, port, deadline):
+    """Does the site answer at all (hub plan 2C-2 R2-M1)? One GET / with Host and SNI = host, certificates NOT
+    checked (QA sites often have self-signed or expired ones; ZAP doesn't check them either), no redirect
+    followed. Any HTTP answer, or a completed TLS handshake, is an answer."""
+    port = port or (443 if scheme == "https" else 80)
+    left = lambda: max(0.1, deadline - time.monotonic())        # noqa: E731
+    try:
+        sock = socket.create_connection((address, port), timeout=min(VERIFY_CONNECT_S, left()))
+    except OSError:
+        return False
+    try:
+        if scheme == "https":
+            ctx = ssl.create_default_context()
+            ctx.check_hostname, ctx.verify_mode = False, ssl.CERT_NONE
+            sock.settimeout(left())
+            try:
+                sock = ctx.wrap_socket(sock, server_hostname=None if netpolicy._parse(host) is not None else host)
+            except (ssl.SSLError, OSError):
+                return False
+            answered = True                                       # the handshake completed
+        else:
+            answered = False
+        sock.settimeout(left())
+        sock.sendall((f"GET / HTTP/1.1\r\nHost: {host_header(host, address, port, scheme)}\r\n"
+                      "User-Agent: orchestratia-web/1\r\nAccept: */*\r\nConnection: close\r\n\r\n").encode("ascii"))
+        try:
+            return sock.recv(16).startswith(b"HTTP/") or answered
+        except OSError:
+            return answered
+    except OSError:
+        return False
+    finally:
+        try:
+            sock.close()
+        except OSError:
+            pass
+
+
+REPORT_MAX = 64 * 1024 * 1024
+ZAP_VERSION = "zap 2.17.1"
+
+
+def web_main(hdr, spec):
+    """web.passive and web.active (hub plan 2C-2 Task 7): the checks, a reachability check, ZAP headless with a
+    plan built here from typed values, then findings parsed from its report inside the sandbox. A ZAP that
+    errors, runs out of time or writes no report ends the run failed, never done."""
+    known = hdr["known"]
+    address, host, port = _network_checks(hdr)
+    web = hdr.get("web") or {}
+    mode, origin, start = web.get("mode"), web.get("origin"), web.get("start")
+    if mode != ("active" if spec.id == "web.active" else "passive") or not web_scans.origin_ok(origin, start, host):
+        end("failed", "the runner refused this web address", known)
+    if spec.id == "web.active" and not sandbox.attack_allowed():
+        end("failed", "this runner doesn't allow attack scans", known)
+    java, jar = hdr["tools"].get("jre"), hdr["tools"].get("zap")
+    if not java or not jar or not os.path.isfile(java) or not os.path.isfile(jar):
+        end("failed", "ZAP isn't installed on this runner", known)
+    u = urllib.parse.urlsplit(origin)
+    if not _preflight(u.scheme, address, host, u.port, time.monotonic() + PREFLIGHT_S):
+        end("failed", "the site didn't answer", known)
+    work = tempfile.mkdtemp(prefix="web-", dir=os.environ.get("TMPDIR") or None)
+    for d in ("tmp", "home"):
+        os.makedirs(os.path.join(work, d))
+    hosts, plan = os.path.join(work, "hosts"), os.path.join(work, "plan.json")
+    try:
+        with open(hosts, "w") as fh:
+            fh.write(web_scans.hosts_file(host, address))
+    except ValueError:
+        end("failed", "the runner refused this host name", known)
+    with open(plan, "w") as fh:
+        fh.write(web_scans.build_plan(mode, origin, start, work))
+    env = {"PATH": "/usr/bin:/bin", "HOME": work, "TMPDIR": os.path.join(work, "tmp"), "LANG": "C.UTF-8"}
+    argv = web_scans.zap_argv(java, os.path.dirname(jar), work, plan, hosts, web_scans.clamp_rate(hdr.get("limits")))
+    deadline = time.monotonic() + max(60, spec.timeout_s - 120)
+    timed_out, rc = target_scans.run_to_deadline(argv, deadline, env, os.path.join(work, "zap.log"))
+    if timed_out:
+        end("failed", "the web scan ran out of time before ZAP wrote its report", known)
+    if rc not in (0, 2):                                   # 2: ZAP's "warnings" (e.g. a 500 on a page)
+        end("failed", "ZAP stopped with an error; the scan didn't complete", known)
+    report = os.path.join(work, "report.json")
+    try:
+        if os.path.getsize(report) > REPORT_MAX:
+            raise OSError
+        with open(report, encoding="utf-8", errors="replace") as fh:
+            text = fh.read()
+    except OSError:
+        end("failed", "ZAP's report was missing or too large", known)
+    findings, capped = web_scans.parse_report(text, origin, spec.id, ZAP_VERSION)
+    try:
+        with open(os.path.join(work, "sites.yaml"), encoding="utf-8", errors="replace") as fh:
+            visited = web_scans.parse_visited(fh.read(32 * 1024 * 1024), origin)
+    except OSError:
+        visited = None                                     # nothing to judge fixes by
+    scope = {"mode": "tool", "history": False, "reachable": True, "visited": visited, "capped": capped}
+    emit({"type": "meta", "tool_version": ZAP_VERSION, "data_as_of": None, "manifests_scanned": [], "scope": scope})
+    for f in findings[:MAX_FINDINGS]:
+        masking.mask_finding(f, known)
+        emit({"type": "finding", "finding": f})
+    if len(findings) > MAX_FINDINGS:
+        end("truncated", "over 5,000 findings; the rest were dropped", known)
+    end("done", None, known)
+
+
+def target_main(hdr, spec):
+    """net.ports and web.tls (plan 2C-1 Task 6): checks first (address, private opt-in, the pinning self-test),
+    then one tool, findings with only the port from the tool, a scope that says what was covered."""
+    known = hdr["known"]
+    address, host, port = _network_checks(hdr)
     limits, opts = hdr.get("limits") or {}, hdr.get("scan") or {}
     public = bool(opts.get("public"))
     work = tempfile.mkdtemp(prefix="scan-", dir=os.environ.get("TMPDIR") or None)
@@ -704,6 +825,8 @@ def main():
     if spec.network:
         if spec.id == "target.verify":
             verify_main(hdr)
+        if spec.id in ("web.passive", "web.active"):
+            web_main(hdr, spec)
         target_main(hdr, spec)
     work = tempfile.mkdtemp(prefix="scan-", dir=os.environ.get("TMPDIR") or None)
     src = os.path.join(work, "src")

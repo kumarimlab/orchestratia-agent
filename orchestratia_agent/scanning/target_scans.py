@@ -172,6 +172,31 @@ def stream_with_deadline(argv, deadline, env, grace=10):
     return lines, timed_out, p.wait()
 
 
+def run_to_deadline(argv, deadline, env, log_path, grace=10):
+    """Run `argv` with stdout and stderr in `log_path` (never the shim's stdout, the protocol channel) until it
+    exits or `deadline` (monotonic) passes; then SIGTERM, a grace period, SIGKILL. Returns (timed_out, returncode);
+    returncode is None when it was stopped. For ZAP (hub plan 2C-2), which writes its results to files."""
+    with open(log_path, "wb") as log:
+        p = subprocess.Popen(argv, stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, env=env,
+                             start_new_session=True)
+        while True:
+            try:
+                return False, p.wait(max(0.0, min(1.0, deadline - time.monotonic())) or 0.01)
+            except subprocess.TimeoutExpired:
+                if time.monotonic() >= deadline:
+                    break
+        try:
+            os.killpg(p.pid, signal.SIGTERM)
+            p.wait(grace)
+        except (subprocess.TimeoutExpired, ProcessLookupError):
+            try:
+                os.killpg(p.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            p.wait()
+        return True, None
+
+
 def testssl_argv(script, address, host, port, out_json, openssl=None):
     port = port or 443
     target = f"[{address}]:{port}" if host == address and _is_v6(address) else f"{host}:{port}"
@@ -259,27 +284,41 @@ def _handshake(address, host, port, timeout, minimum=None, maximum=None, verify=
 
 
 def _old_versions(address, host, port, timeout):
-    """Which of TLS 1.0/1.1 the server still accepts (always with SNI)."""
+    """Which of TLS 1.0/1.1 the server still accepts (always with SNI). `timeout` is a number or a callable giving
+    the time left for each handshake (tls_basic's overall deadline)."""
     found = []
     for name, rule, sev, words in _VERSIONS:
         v = getattr(ssl.TLSVersion, name, None)
         if v is None:
             continue
         try:
-            _handshake(address, host, port, timeout, minimum=v, maximum=v, verify=False, legacy=True).close()
+            t = timeout() if callable(timeout) else timeout
+            _handshake(address, host, port, t, minimum=v, maximum=v, verify=False, legacy=True).close()
             found.append((rule, sev, words))
         except (ssl.SSLError, OSError, ValueError):
             pass
     return found
 
 
-def tls_basic(address, host, port, version, timeout=10):
+BASIC_DEADLINE_S = 120
+OUT_OF_TIME = "the TLS check ran out of time"
+
+
+def tls_basic(address, host, port, version, timeout=10, deadline_s=BASIC_DEADLINE_S):
     """(findings, reachable) for a DNS-proved address: what a browser would see for `host`. Every connection
     sends SNI = host; no probes, no handshake without the name (plan 2C-1 R2-H6). Raises ScanFailed when no
     TLS conversation happened at all: a closed port, silence, or no handshake in any version (final review
-    I4) — never a clean result."""
+    I4) — never a clean result — and when the whole check takes longer than `deadline_s` (a server that drips
+    its answers: hub plan 2C-2, minor b)."""
     port = port or 443
     findings = []
+    deadline = time.monotonic() + deadline_s
+
+    def left():
+        rest = deadline - time.monotonic()
+        if rest <= 0:
+            raise ScanFailed(OUT_OF_TIME)
+        return min(timeout, rest)
 
     def add(rule, sev, title, evidence, description):
         findings.append(_finding("web.tls", f"tlsbasic:{rule}", sev, title, description, evidence, port,
@@ -289,7 +328,7 @@ def tls_basic(address, host, port, version, timeout=10):
         for rule, sev, words in found:
             add(rule, sev, f"{words} is offered", words, "Old TLS versions are deprecated; offer only TLS 1.2 and 1.3.")
     try:
-        s = _handshake(address, host, port, timeout)
+        s = _handshake(address, host, port, left())
         trusted = True
     except ssl.SSLCertVerificationError as e:
         trusted = False
@@ -303,15 +342,16 @@ def tls_basic(address, host, port, version, timeout=10):
             add("untrusted-chain", "medium", "The certificate isn't trusted", why or "verification failed",
                 "Browsers won't trust it: use a certificate from a public CA and send the full chain.")
         try:
-            s = _handshake(address, host, port, timeout, verify=False)
+            s = _handshake(address, host, port, left(), verify=False)
         except (ssl.SSLError, OSError):
             raise ScanFailed(f"no TLS handshake completed on port {port}") from None
     except ConnectionRefusedError:
         raise ScanFailed(f"nothing accepted a connection on port {port}") from None
     except (socket.timeout, TimeoutError):
+        left()                                     # out of time overall: say that, not "didn't answer"
         raise ScanFailed(f"the address didn't answer on port {port}") from None
     except (ssl.SSLError, OSError):
-        old = _old_versions(address, host, port, timeout)
+        old = _old_versions(address, host, port, left)
         if not old:
             raise ScanFailed(f"no TLS handshake completed on port {port}") from None
         add("no-tls12", "high", "TLS 1.2 or newer isn't offered", ", ".join(w for _, _, w in old),
@@ -327,11 +367,12 @@ def tls_basic(address, host, port, version, timeout=10):
                 add("expiring-14d", "medium", "The certificate expires within 14 days", info["notAfter"],
                     "Renew it before it expires.")
         try:
-            s.settimeout(timeout)
+            s.settimeout(left())
             s.sendall(f"GET / HTTP/1.1\r\nHost: {host}\r\nUser-Agent: orchestratia-tls/1\r\nConnection: close\r\n\r\n"
                       .encode("ascii"))
             head = b""
             while b"\r\n\r\n" not in head and len(head) < 16384:
+                s.settimeout(left())
                 chunk = s.recv(4096)
                 if not chunk:
                     break
@@ -345,7 +386,7 @@ def tls_basic(address, host, port, version, timeout=10):
             add("no-tls12", "high", "TLS 1.2 or newer isn't offered", proto or "unknown", "Enable TLS 1.2 and 1.3.")
     finally:
         s.close()
-    add_old(_old_versions(address, host, port, timeout))
+    add_old(_old_versions(address, host, port, left))
     return findings, True
 
 

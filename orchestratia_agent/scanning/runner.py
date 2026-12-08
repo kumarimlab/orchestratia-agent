@@ -2,13 +2,15 @@
 snapshot comes from dl-helper running AS THE SESSION'S USER, goes into the sandbox's
 stdin, and JSON lines come back out, re-validated and re-masked before upload."""
 import asyncio
+import contextlib
 import json
 import logging
 import os
 import re
+import shutil
 import time
 
-from . import catalog, masking, netpolicy, pack, sandbox
+from . import catalog, masking, netpolicy, pack, sandbox, web_scans
 from . import launch as launch_codes
 
 log = logging.getLogger("orchestratia.scan")
@@ -84,7 +86,7 @@ def validate_finding(obj):
     if not isinstance(obj, dict) or set(obj) != set(_KEYS) or obj.get("severity") not in _SEVERITIES:
         return None
     loc, refs = obj.get("location"), obj.get("references")
-    if not isinstance(loc, dict) or loc.get("kind") not in ("file", "host") or not isinstance(refs, dict):
+    if not isinstance(loc, dict) or loc.get("kind") not in ("file", "host", "url") or not isinstance(refs, dict):
         return None
     out = {k: obj[k] for k in _KEYS}
     for k in ("scan_id", "rule_id", "title", "description", "tool", "tool_version"):
@@ -96,6 +98,13 @@ def validate_finding(obj):
         out["location"] = {"kind": "host",
                            "port": port if isinstance(port, int) and not isinstance(port, bool) and 0 < port < 65536 else None,
                            "protocol": "tcp"}
+        out["references"] = {k: _strs(refs.get(k), 20, 512) for k in ("cwe", "cve", "urls")}
+        return out
+    if loc.get("kind") == "url":
+        # a web scan's finding (hub plan 2C-2): the hub fills host and address and re-templates the path
+        method = str(loc.get("method") or "GET").upper()
+        out["location"] = {"kind": "url", "method": method if re.fullmatch(r"[A-Z]{1,10}", method) else "GET",
+                           "url": _mc(loc.get("url") or "/", 512), "param": _mc(loc.get("param") or "", 128)}
         out["references"] = {k: _strs(refs.get(k), 20, 512) for k in ("cwe", "cve", "urls")}
         return out
     line = loc.get("line")
@@ -113,6 +122,13 @@ def _clean_scope(sc):
             out["reachable"] = sc["reachable"]
         if isinstance(sc.get("ports"), str) and len(sc["ports"]) <= 8192:
             out["ports"] = sc["ports"]
+        if "visited" in sc:                                  # web scans (hub plan 2C-2): None fixes nothing
+            v = sc["visited"]
+            out["visited"] = [_mc(p, 512) for p in v if isinstance(p, str)] \
+                if isinstance(v, list) and len(v) <= web_scans.MAX_VISITED else None
+        if "capped" in sc:
+            c = sc["capped"]
+            out["capped"] = [_mc(r, 120) for r in c if isinstance(r, str)] if isinstance(c, list) and len(c) <= 500 else None
         return out
     return None
 
@@ -149,7 +165,55 @@ def _clean_meta(meta):
             "scope": _clean_scope(meta.get("scope")), "verify": _clean_verify(meta.get("verify"))}
 
 
-TARGET_SCANS = ("net.ports", "web.tls")
+TARGET_SCANS = ("net.ports", "web.tls", "web.passive", "web.active")
+WEB_SCANS = ("web.passive", "web.active")
+WEB_MEMORY = int(2.5 * 2 ** 30)            # ZAP's unit may use 2 GB; leave the box some (hub plan 2C-2)
+WEB_DISK = 5 * 10 ** 9                     # ZAP stores every request and response under the unit's state dir
+
+
+def _mem_available():
+    try:
+        with open("/proc/meminfo") as fh:
+            for line in fh:
+                if line.startswith("MemAvailable:"):
+                    return int(line.split()[1]) * 1024
+    except (OSError, ValueError, IndexError):
+        pass
+    return 0
+
+
+def _disk_free():
+    p = sandbox.STATE_ROOT
+    while not os.path.isdir(p) and p != os.sep:
+        p = os.path.dirname(p)
+    try:
+        return shutil.disk_usage(p)[2]
+    except OSError:
+        return 0
+
+
+def web_problem(msg, target, runner_dir, trusted_uids):
+    """Why this runner won't start a web scan, or None (hub plan 2C-2 Task 7)."""
+    web = msg.get("web") if isinstance(msg.get("web"), dict) else {}
+    want = "active" if msg.get("scan_id") == "web.active" else "passive"
+    if web.get("mode") != want or not web_scans.origin_ok(web.get("origin"), web.get("start"), target.get("host")):
+        return "the hub sent a web address this runner refuses"
+    if want == "active" and not sandbox.attack_allowed():
+        return ("this runner doesn't allow attack scans; its owner can allow them with "
+                "sudo orchestratia scanners install --allow-attack")
+    if _mem_available() < WEB_MEMORY:
+        return "this runner doesn't have the 2.5 GB of free memory a web scan needs"
+    if _disk_free() < WEB_DISK:
+        return "this runner doesn't have the 5 GB of free disk a web scan needs"
+    tools = pack.tool_paths()
+    if not all(t in tools for t in pack.WEB_TOOLS):
+        return "ZAP isn't installed on this server; its owner runs sudo orchestratia scanners install"
+    bad = pack.integrity_problem(runner_dir, [tools[t] for t in pack.WEB_TOOLS], None, trusted_uids,
+                                 trees=pack.tool_trees())
+    if bad:
+        log.error(f"scanner pack integrity check failed: {bad}")
+        return "the scanner pack's files aren't root-owned and protected on this server"
+    return None
 STALE_AFTER_S, SKEW_S = 600, 300
 
 
@@ -287,6 +351,7 @@ class ScanRunner:
         # Runs whose sandbox could not be stopped/removed: the id is never used again.
         self._unclean = set()
         self._other = asyncio.Semaphore(2)     # per runner, created inside the running loop
+        self._web = asyncio.Semaphore(1)       # one ZAP at a time (hub plan 2C-2): it needs 2 GB
 
     def _now(self):
         return self.clock() if self.clock is not None else asyncio.get_running_loop().time()
@@ -621,7 +686,12 @@ class ScanRunner:
                    "sudo orchestratia scanners install --allow-private")
         if why is None and await asyncio.to_thread(netpolicy.is_local, address):
             why = "that address belongs to this runner; use a runner-local target"
-        if why is None:
+        if why is None and spec.id in WEB_SCANS:
+            if not os.path.isfile(os.path.join(self.runner_dir, "shim.py")):
+                why = "the scanner pack isn't installed on this server"
+            else:
+                why = await asyncio.to_thread(web_problem, msg, target, self.runner_dir, self.trusted_uids)
+        elif why is None:
             # the pack check code scans and target.verify make before every launch, here too (final review I6):
             # the tool itself (naabu, or the testssl tree) must be root-owned and protected
             tool = None if (spec.id == "web.tls" and (msg.get("scan") or {}).get("tls_mode") != "full") \
@@ -640,7 +710,10 @@ class ScanRunner:
             ack = {"refused": why[:200]}               # the hub fails the run with the real reason (final review I3)
         meta, status = None, "failed"
         await _SWEEP_DONE.wait()
-        async with self._other:
+        async with contextlib.AsyncExitStack() as slots:
+            if spec.id in WEB_SCANS:
+                await slots.enter_async_context(self._web)        # the web slot first, then a general one
+            await slots.enter_async_context(self._other)
             try:
                 if await self.hub.post(f"/server/security/runs/{rid}/ack", ack) != 200:
                     log.info(f"scan {rid}: hub refused the ack; not running")
@@ -664,6 +737,7 @@ class ScanRunner:
                                                       "port": target.get("port")},
                        "limits": msg.get("limits") if isinstance(msg.get("limits"), dict) else {},
                        "scan": msg.get("scan") if isinstance(msg.get("scan"), dict) else {},
+                       "web": msg.get("web") if spec.id in WEB_SCANS and isinstance(msg.get("web"), dict) else None,
                        "tools": pack.tool_paths(), "known": []}
                 box = {}
                 state = {"phase": "scanning", "message": f"running {spec.id} in the sandbox"}

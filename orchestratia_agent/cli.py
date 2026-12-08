@@ -2306,6 +2306,10 @@ def main():
     scanners_install_p.add_argument("--allow-private", action="store_true",
                                     help="let network scans reach private addresses (10.x, 172.16-31.x, 192.168.x, "
                                          "100.64.x, fc00::/7) from this server; without it only public ones")
+    scanners_install_p.add_argument("--allow-attack", action="store_true",
+                                    help="let this server run attack scans (web.active) on targets the project "
+                                         "owner marked as QA. Attack scans send attack payloads; allow them only "
+                                         "on a runner meant for QA")
     scanners_sub.add_parser("status", help="Show installed scanners, data date and sandbox support")
     scanners_sub.add_parser("refresh", help="Refresh vulnerability data now")
 
@@ -2443,7 +2447,11 @@ def main():
                 print(f"Error: {e}", file=sys.stderr)
                 sys.exit(1)
             try:
-                pack.install(allow_private=bool(getattr(args, "allow_private", False)))
+                attack = bool(getattr(args, "allow_attack", False))
+                pack.install(allow_private=bool(getattr(args, "allow_private", False)), allow_attack=attack)
+                if attack:
+                    print("Attack scans are allowed on this server: they send attack payloads to targets the "
+                          "project owner marked as QA. Allow them only on a runner meant for QA.")
                 why = pack.testssl_problem()
                 if why:
                     print(f"Warning: {why}; TLS scans stay off on this server until it's installed.", file=sys.stderr)

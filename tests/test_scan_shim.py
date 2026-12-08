@@ -76,7 +76,7 @@ with tempfile.TemporaryDirectory() as tmp:
        lines and lines[-1]["type"] == "end" and lines[-1]["status"] in ("failed", "done")
        and "root:" not in json.dumps(lines), lines[-1:])
 
-    rc, lines, _ = run({"scan_id": "web.active"}, b"", tmp)
+    rc, lines, _ = run({"scan_id": "api.active"}, b"", tmp)
     ok("an unknown scan id ends failed", lines and lines[-1]["status"] == "failed" and "unknown scan" in lines[-1]["error"])
 
     rc, lines, _ = run(hdr, b"\x00garbage-not-a-tar", tmp)

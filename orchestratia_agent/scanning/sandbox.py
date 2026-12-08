@@ -14,7 +14,7 @@ import time
 RUNNER_DIR = "/opt/orchestratia/scanners/runner"
 # What `pack.sync_runner_files` copies into RUNNER_DIR (root-owned; the launcher runs from it).
 RUNNER_FILES = ("shim.py", "masking.py", "parsers.py", "code_agent.py", "catalog.py", "sandbox.py", "launch.py",
-                "netpolicy.py", "target_scans.py", "gitleaks.toml", "openssl-nx")
+                "netpolicy.py", "target_scans.py", "web_scans.py", "gitleaks.toml", "openssl-nx")
 RUNNER_EXECUTABLES = ("openssl-nx",)          # run directly inside the sandbox (testssl's --openssl): 0755
 RUNNER_STAMP = RUNNER_DIR + "/RUNNER_SHA256"     # runner_hash of the copies, written at install
 OUT_OF_DATE = "the scanner runner is out of date — run: sudo orchestratia scanners install"
@@ -228,6 +228,25 @@ def parent_slice_allow():
 
 
 ALLOW_PRIVATE_PATH = RUNNER_DIR + "/allow_private"      # written by `scanners install --allow-private` (root)
+ALLOW_ATTACK_PATH = RUNNER_DIR + "/allow_attack"        # written by `scanners install --allow-attack` (root, 2C-2)
+
+
+def _flag(path):
+    """A root-owned regular file holding "1"; a link or anything else counts as no."""
+    try:
+        st = os.lstat(path)
+        if not os.path.isfile(path) or os.path.islink(path) or st.st_uid not in (0, os.geteuid()):
+            return False
+        with open(path) as f:
+            return f.read().strip() == "1"
+    except OSError:
+        return False
+
+
+def attack_allowed():
+    """The box owner let attack scans run from this server (hub plan 2C-2, spec §8.6): on top of the hub's QA mark
+    and the typed confirmation, so a compromised hub alone can't make this runner attack anything."""
+    return _flag(ALLOW_ATTACK_PATH)
 
 
 def private_allowed():

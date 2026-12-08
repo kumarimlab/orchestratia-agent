@@ -32,7 +32,7 @@ CLEAN_ENV = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LANG": "C.UTF-8"}
 # Everything `pack.sync_runner_files` puts beside this file (pack.RUNNER_FILES): all of it reaches root or the
 # sandbox, so all of it must be root's alone.
 _CHECKED = ("launch.py", "sandbox.py", "catalog.py", "shim.py", "masking.py", "parsers.py", "code_agent.py",
-            "netpolicy.py", "target_scans.py", "gitleaks.toml", "openssl-nx")
+            "netpolicy.py", "target_scans.py", "web_scans.py", "gitleaks.toml", "openssl-nx")
 
 
 def _safe_tree(paths):

@@ -67,6 +67,63 @@
           "sha256": "23bb53d50ae093b89631e9fff547c087f632bf35f7a3d7dc78dd4ffff56cd779",
           "archive": "tree.tar.gz"
         }
+      },
+      "skip": [
+        "bin/"
+      ]
+    },
+    "zap": {
+      "version": "2.17.1",
+      "license": "Apache-2.0",
+      "binary": "zap-2.17.1.jar",
+      "keep_plugins": [
+        "ascanrules-release-84.zap",
+        "automation-beta-0.62.0.zap",
+        "callhome-release-0.23.0.zap",
+        "commonlib-release-1.44.0.zap",
+        "database-alpha-0.9.0.zap",
+        "exim-beta-0.22.0.zap",
+        "formhandler-beta-6.8.0.zap",
+        "network-beta-0.33.0.zap",
+        "oast-beta-0.26.0.zap",
+        "pscan-alpha-0.6.0.zap",
+        "pscanrules-release-79.zap",
+        "reports-release-0.46.0.zap",
+        "retire-release-0.69.0.zap",
+        "scanpolicies-alpha-0.8.0.zap",
+        "spider-release-0.20.0.zap"
+      ],
+      "assets": {
+        "x86_64": {
+          "url": "https://github.com/zaproxy/zaproxy/releases/download/v2.17.1/ZAP_2.17.1_Linux.tar.gz",
+          "sha256": "422ef5424c291a6ed7154894e83df3f4e6fbad511465c0ceaf0fc47b0eb24a58",
+          "archive": "tree.tar.gz"
+        },
+        "aarch64": {
+          "url": "https://github.com/zaproxy/zaproxy/releases/download/v2.17.1/ZAP_2.17.1_Linux.tar.gz",
+          "sha256": "422ef5424c291a6ed7154894e83df3f4e6fbad511465c0ceaf0fc47b0eb24a58",
+          "archive": "tree.tar.gz"
+        }
+      }
+    },
+    "jre": {
+      "version": "17.0.21.1+2",
+      "license": "GPL-2.0-only WITH Classpath-exception-2.0 (run as a separate program)",
+      "binary": "bin/java",
+      "drop_links_under": [
+        "legal/"
+      ],
+      "assets": {
+        "x86_64": {
+          "url": "https://github.com/adoptium/temurin17-binaries/releases/download/jdk-17.0.21.1%2B2/OpenJDK17U-jre_x64_linux_hotspot_17.0.21.1_2.tar.gz",
+          "sha256": "5a092a0bc21de4c3d855480edd7945be9cfe157b38cdb84dac280511893bb009",
+          "archive": "tree.tar.gz"
+        },
+        "aarch64": {
+          "url": "https://github.com/adoptium/temurin17-binaries/releases/download/jdk-17.0.21.1%2B2/OpenJDK17U-jre_aarch64_linux_hotspot_17.0.21.1_2.tar.gz",
+          "sha256": "ed968eb2cde06ba38c3d957956cab7faced9181aaeebed4904f89e2e6efa8d11",
+          "archive": "tree.tar.gz"
+        }
       }
     }
   }

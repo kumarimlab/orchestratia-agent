@@ -168,12 +168,24 @@ def _osv_dir(db, uids):
     return os.path.join(os.path.dirname(db), target), None
 
 
-def integrity_problem(runner_dir, tools, db, uids=(0,)):
+MAX_TREE_ENTRIES = 5000
+
+
+def integrity_problem(runner_dir, tools, db, uids=(0,), trees=()):
     """None when everything a scan sandbox executes or reads from the pack is root-owned and
     writable by nobody else, all the way up; else the first problem (L3). Checked at install and
-    before every launch."""
+    before every launch. `trees` (ZAP, the JRE: hub plan 2C-2) are walked whole; one too big to walk
+    is refused rather than checked in part."""
     checks = [(runner_dir, True)] + [(os.path.join(runner_dir, f), False) for f in RUNNER_FILES]
     checks += [(t, False) for t in tools or ()]
+    for tree in trees or ():
+        walked = [(tree, True)]
+        for r, dirs, files in os.walk(tree, followlinks=False):
+            walked += [(os.path.join(r, d), True) for d in dirs]
+            walked += [(os.path.join(r, f), False) for f in files]
+            if len(walked) > MAX_TREE_ENTRIES:
+                return f"{tree} has too many files to check"
+        checks += walked
     for t in tools or ():
         # a tool that is a tree (testssl.sh with its etc/ and utils/): every file and directory in it
         tree = os.path.dirname(t)
@@ -317,10 +329,15 @@ def extract_zip_member(archive, member, dest):
             shutil.copyfileobj(src, out)
 
 
-def extract_tree(archive, dest, skip=()):
-    """Unpack a source tarball's single top directory into `dest`: regular files and directories only (a link
-    anywhere is refused), nothing outside `dest`, the paths in `skip` (relative, e.g. "bin/") left out."""
+def extract_tree(archive, dest, skip=(), keep=None, drop_links_under=()):
+    """Unpack a source tarball's single top directory into `dest`: regular files and directories only, nothing
+    outside `dest`, the paths in `skip` (relative, e.g. "bin/") left out.
+    - `keep` (ZAP, hub plan 2C-2 Ruling 7): the only file names allowed under `plugin/`; every other add-on is left
+      out, and a listed one missing from the archive refuses it.
+    - `drop_links_under` (the JRE's `legal/`, whose links duplicate `legal/java.base/`): symlinks there are left
+      out. A link anywhere else refuses the archive, so an installed tree never holds one (R2-M4)."""
     os.makedirs(dest, exist_ok=True)
+    seen = set()
     with tarfile.open(archive, mode="r:gz") as tf:
         for m in tf.getmembers():
             parts = m.name.split("/", 1)
@@ -329,10 +346,16 @@ def extract_tree(archive, dest, skip=()):
                 continue
             if m.name.startswith("/") or ".." in m.name.split("/"):
                 raise InstallError(f"refusing the archive member {m.name!r}")
+            if m.issym() and any(rel.startswith(d) for d in drop_links_under):
+                continue
             if not (m.isfile() or m.isdir()):
                 raise InstallError(f"{m.name} in the archive is a link or device; refusing the archive")
             if any(rel == s.rstrip("/") or rel.startswith(s) for s in skip):
                 continue
+            if keep is not None and rel.startswith("plugin/") and m.isfile():
+                if rel[len("plugin/"):] not in keep:
+                    continue
+                seen.add(rel[len("plugin/"):])
             target = os.path.join(dest, rel)
             if m.isdir():
                 os.makedirs(target, exist_ok=True)
@@ -342,6 +365,8 @@ def extract_tree(archive, dest, skip=()):
             with open(target, "wb") as out:
                 shutil.copyfileobj(src, out)
             os.chmod(target, 0o755 if m.mode & 0o111 else 0o644)
+    if keep is not None and set(keep) - seen:
+        raise InstallError(f"the archive is missing {', '.join(sorted(set(keep) - seen))}; refusing it")
 
 
 def _openssl_major():
@@ -361,6 +386,45 @@ def testssl_problem():
     if _openssl_major() < 3:
         return "the TLS scan needs OpenSSL 3 on this server"
     return None
+
+
+PACK_NEEDS_BYTES = 1_200_000_000      # ZAP (~300 MB unpacked) + the JRE (~130 MB) + the download, with room
+
+
+def free_space_problem(root, need_bytes=PACK_NEEDS_BYTES):
+    """Why the pack can't be unpacked under `root` (the nearest existing directory), or None (hub plan 2C-2)."""
+    p = os.path.abspath(root)
+    while not os.path.isdir(p) and p != os.sep:
+        p = os.path.dirname(p)
+    free = shutil.disk_usage(p)[2]
+    if free < need_bytes:
+        return (f"the scanner pack needs about {need_bytes / 1e9:.1f} GB free under {root} "
+                f"(has {free / 1e9:.1f} GB)")
+    return None
+
+
+ALLOW_ATTACK = "allow_attack"
+
+
+def set_allow_attack(on, runner_dir=None):
+    """`scanners install --allow-attack` (hub plan 2C-2, spec §8.6): only then may this box run attack scans,
+    whatever the hub asks. Root-owned, beside the runner files."""
+    path = os.path.join(runner_dir or os.path.join(SCANNERS_ROOT, "runner"), ALLOW_ATTACK)
+    if on:
+        with open(path + ".tmp", "w") as f:
+            f.write("1\n")
+        os.chmod(path + ".tmp", 0o644)
+        os.replace(path + ".tmp", path)
+    elif os.path.lexists(path):
+        os.unlink(path)
+
+
+def allows_attack(runner_dir=None):
+    path = os.path.join(runner_dir or os.path.join(SCANNERS_ROOT, "runner"), ALLOW_ATTACK)
+    try:
+        return not os.path.islink(path) and open(path).read().strip() == "1"
+    except OSError:
+        return False
 
 
 def set_allow_private(on, runner_dir=None):
@@ -384,7 +448,8 @@ def allows_private(runner_dir=None):
         return False
 
 
-def install(root=SCANNERS_ROOT, manifest=None, arch=None, fetch=_fetch, require_root=True, allow_private=None):
+def install(root=SCANNERS_ROOT, manifest=None, arch=None, fetch=_fetch, require_root=True, allow_private=None,
+            allow_attack=None):
     if require_root and os.geteuid() != 0:
         raise InstallError("Run this as root: sudo orchestratia scanners install")
     if is_hub_host():
@@ -399,6 +464,10 @@ def install(root=SCANNERS_ROOT, manifest=None, arch=None, fetch=_fetch, require_
     arch = arch or platform.machine()
     _mkdir(root)
     _clean_stale(root, tuple(f".{n}-" for n in manifest["tools"]))
+    if any(not os.path.isfile(os.path.join(root, n, t["version"], t["binary"])) for n, t in manifest["tools"].items()):
+        why = free_space_problem(root)
+        if why:
+            raise InstallError(f"{why[0].upper()}{why[1:]}. Nothing was installed.")
     staged = []
     try:
         for name, tool in manifest["tools"].items():
@@ -424,7 +493,10 @@ def install(root=SCANNERS_ROOT, manifest=None, arch=None, fetch=_fetch, require_
                 if why:
                     raise InstallError(f"{name} {tool['version']}: {why}. Nothing was installed.")
             elif asset["archive"] == "tree.tar.gz":
-                extract_tree(dl, tmp, skip=("bin/",))      # testssl's bundled 1.0.2 OpenSSL is never installed
+                # testssl: its bundled 1.0.2 OpenSSL (bin/) is never installed; ZAP: only the add-ons it needs
+                # (keep_plugins); the JRE: legal/ links dropped (hub plan 2C-2, R2-M4)
+                extract_tree(dl, tmp, skip=tuple(tool.get("skip", ())), keep=tool.get("keep_plugins"),
+                             drop_links_under=tuple(tool.get("drop_links_under", ())))
             elif asset["archive"] == "tar.gz":
                 with tarfile.open(dl, mode="r:gz") as tf:
                     member = tf.getmember(tool["binary"])
@@ -449,11 +521,30 @@ def install(root=SCANNERS_ROOT, manifest=None, arch=None, fetch=_fetch, require_
     sync_runner_files(root)
     if allow_private is not None:
         set_allow_private(allow_private, os.path.join(root, "runner"))
+    if allow_attack is not None:
+        set_allow_attack(allow_attack, os.path.join(root, "runner"))
     why = integrity_problem(os.path.join(root, "runner"), list(tool_paths(root, manifest).values()), None,
-                            uids=(0, os.geteuid()))          # (0, 0) as root; tests install unprivileged
+                            uids=(0, os.geteuid()), trees=tool_trees(root, manifest))   # (0, 0) as root
     if why:
         raise InstallError(f"The scanner pack isn't protected: {why}. Scans stay off until it is root-owned.")
     return status(root)
+
+
+WEB_TOOLS = ("zap", "jre")
+
+
+def tool_trees(root=SCANNERS_ROOT, manifest=None):
+    """The installed directories of the web-scan tools (ZAP, the JRE), which integrity_problem walks whole."""
+    if manifest is None:
+        with open(MANIFEST) as f:
+            manifest = json.load(f)
+    out = []
+    for name in WEB_TOOLS:
+        tool = manifest["tools"].get(name)
+        d = os.path.join(root, name, tool["version"]) if tool else None
+        if d and os.path.isfile(os.path.join(d, tool["binary"])):
+            out.append(d)
+    return out
 
 
 def tool_paths(root=SCANNERS_ROOT, manifest=None):
@@ -564,9 +655,17 @@ def _capability():
     scans = [s.id for s in catalog.CATALOG.values() if s.tool == "orchestratia" or s.tool in have]
     if "web.tls" in scans and testssl_problem():
         scans.remove("web.tls")                       # testssl can't run here (missing host tools or OpenSSL 3)
+    # web scans need ZAP and its JRE, both whole trees root-owned; the attack scan also the box owner's opt-in
+    web_ok = all(t in have for t in WEB_TOOLS) and integrity_problem(
+        sandbox.RUNNER_DIR, [st["tools"][t] for t in WEB_TOOLS], None, trees=tool_trees()) is None
+    if not web_ok:
+        scans = [s for s in scans if s not in ("web.passive", "web.active")]
+    elif not allows_attack():
+        scans = [s for s in scans if s != "web.active"]
     from . import netpolicy
     return {"catalog_version": catalog.CATALOG_VERSION, "scans": scans if st["sandbox"]["ok"] and os.path.isfile(sandbox.RUNNER_DIR + "/shim.py") else [],
             "sandbox": st["sandbox"], "data": {"osv": st["osv_as_of"]}, "allow_private": allows_private(),
+            "allow_attack": allows_attack(),
             # so the hub never approves this runner for a target that is the runner itself (plan 2B)
             "local_addresses": netpolicy.local_addresses()}
 

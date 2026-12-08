@@ -168,7 +168,7 @@ ok("no sandbox → failed with the reason, nothing launched",
    hub.calls[-1][1]["status"] == "failed" and "can't sandbox" in hub.calls[-1][1]["error"], hub.calls[-1])
 
 hub = FakeHub()
-asyncio.run(go(hub, [], msg=dict(MSG, scan_id="web.active")))
+asyncio.run(go(hub, [], msg=dict(MSG, scan_id="api.active")))
 ok("an unknown scan → failed", hub.calls[-1][1]["status"] == "failed" and "unknown scan" in hub.calls[-1][1]["error"])
 
 hub = FakeHub()

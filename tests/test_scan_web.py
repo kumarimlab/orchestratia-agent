@@ -217,6 +217,11 @@ def test_origin_ok():
     assert not ws.origin_ok("https://qa.example.com", "https://qa.example.com.evil/", "qa.example.com")
     assert not ws.origin_ok("https://qa.example.com/x", "https://qa.example.com/x/", "qa.example.com")   # not an origin
     assert not ws.origin_ok("https://qa.example.com\\E.*\\Q", "https://qa.example.com\\E.*\\Q/", "qa.example.com")
+    # final review M1: pattern and substitution characters in the start URL are refused
+    for bad in ("https://qa.example.com/${HOME}", "https://qa.example.com/a b", "https://qa.example.com/a\"b",
+                "https://qa.example.com/{x}", "https://qa.example.com/a|b", "https://qa.example.com/a^b"):
+        assert not ws.origin_ok("https://qa.example.com", bad, "qa.example.com"), bad
+    assert ws.origin_ok("https://qa.example.com", "https://qa.example.com/app(1)/?x=1", "qa.example.com")
 
 
 def _jobs(plan):
@@ -235,6 +240,13 @@ def test_passive_plan_never_attacks():
     assert jobs["export"]["parameters"] == {"type": "yaml", "source": "sitestree", "fileName": "/w/sites.yaml"}
     assert order.index("export") == order.index("passiveScan-wait") + 1          # R2-H3
     assert jobs["report"]["parameters"]["template"] == "traditional-json"
+    # final review C1: a passive wait that stops early leaves fetched pages unscanned; wait for the queue to drain
+    assert jobs["passiveScan-wait"]["parameters"]["maxDuration"] == 0
+    # final review M1: ZAP turns the context URL into a pattern (url + ".*"); give it the plain origin root
+    assert ctx["urls"] == ["https://qa.example.com/"]
+    plan2 = json.loads(ws.build_plan("passive", "https://qa.example.com", "https://qa.example.com/app/x", "/w"))
+    assert plan2["env"]["contexts"][0]["urls"] == ["https://qa.example.com/"]
+    assert {j["type"]: j for j in plan2["jobs"]}["spider"]["parameters"]["url"] == "https://qa.example.com/app/x"
 
 
 def test_active_plan():
@@ -331,8 +343,20 @@ def test_parse_report_bad_input():
 def test_parse_visited_real_sites_tree():
     with open(os.path.join(FIX, "zap-sites.yaml")) as f:
         v = ws.parse_visited(f.read(), ORIGIN)
-    assert v is not None and "/a/{n}" in v and "/" in v and "/search" in v and "/r" in v
-    assert "/a" not in v                                       # a parent node never requested (no statusCode)
+    assert v is not None and "GET /a/{n}" in v and "GET /" in v and "GET /search" in v and "GET /r" in v
+    assert not any(e.endswith(" /a") for e in v)                # a parent node never requested (no statusCode)
+
+
+def test_parse_visited_counts_only_real_answers():
+    """final review I1/I2: the method is part of a visited page, and a 403/429/5xx answer isn't a visit."""
+    tree = "- node: Sites\n  children:\n"
+    for name, method, path, status in (("ok", "GET", "/ok", 200), ("moved", "GET", "/moved", 301),
+                                       ("blocked", "GET", "/blocked", 403), ("slow", "GET", "/slow", 429),
+                                       ("err", "GET", "/err", 500), ("form", "POST", "/form", 200)):
+        tree += (f"  - node: {method}:{name}\n    url: {ORIGIN}{path}\n    method: {method}\n"
+                 f"    statusCode: {status}\n")
+    v = ws.parse_visited(tree, ORIGIN)
+    assert v == ["GET /moved", "GET /ok", "POST /form"], v
 
 
 def test_parse_visited_masks_and_caps(monkeypatch):
@@ -340,7 +364,7 @@ def test_parse_visited_masks_and_caps(monkeypatch):
             "    method: GET\n    statusCode: 200\n  - node: GET:y\n    url: 'http://other.example/y'\n"
             "    method: GET\n    statusCode: 200\n")
     v = ws.parse_visited(tree, ORIGIN)
-    assert v is not None and not any("abcdefghij12" in p for p in v) and v and all(p.startswith("/invite/") for p in v)
+    assert v is not None and not any("abcdefghij12" in p for p in v) and v and all(p.startswith("GET /invite/") for p in v)
     monkeypatch.setattr(ws, "MAX_VISITED", 0)
     assert ws.parse_visited(tree, ORIGIN) is None
     assert ws.parse_visited(":::not yaml", ORIGIN) in (None, [])
@@ -411,7 +435,7 @@ def test_web_main_done(web_env, monkeypatch, capsys):
     meta = [x for x in lines if x["type"] == "meta"][0]
     assert end["status"] == "done", end
     assert meta["tool_version"] == "zap 2.17.1" and meta["scope"]["reachable"] is True
-    assert "/a/{n}" in meta["scope"]["visited"] and meta["scope"]["capped"] == []
+    assert "GET /a/{n}" in meta["scope"]["visited"] and meta["scope"]["capped"] == []
     finds = [x["finding"] for x in lines if x["type"] == "finding"]
     assert finds and all(f["location"]["kind"] == "url" for f in finds)
 

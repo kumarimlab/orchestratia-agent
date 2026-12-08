@@ -19,7 +19,7 @@ WEB_RATE_CEILING = 50              # requests a second per run; no setting can e
 MAX_PER_RULE = 50                  # distinct (method, path template, param) per rule; more and the rule is capped
 MAX_ALERTS_PER_RULE = 1000         # ZAP's passive cap; a rule that reaches it stopped checking pages (R2-M3)
 MAX_VISITED = 5000
-SPIDER_MINUTES, PASSIVE_WAIT_MINUTES = 10, 5
+SPIDER_MINUTES = 10
 ACTIVE_MINUTES, ACTIVE_RULE_MINUTES = 60, 5
 _SEVERITY = {"3": "high", "2": "medium", "1": "low", "0": "info"}
 _SESSION_RULES = ("3",)            # session id in the URL: its evidence is the session value
@@ -63,9 +63,15 @@ def _split(url):
         return None, None
 
 
+_START_BAD = re.compile(r"[\s\"'<>\\^`{|}]|\$\{")
+
+
 def origin_ok(origin, start, host):
-    """The origin is exactly scheme://host[:port] for the run's host, and the start URL lies under it."""
+    """The origin is exactly scheme://host[:port] for the run's host, and the start URL lies under it. The start
+    URL holds no whitespace, quotes, pattern-only characters or ${…} (ZAP substitutes variables): final review M1."""
     if not all(isinstance(x, str) and x for x in (origin, start, host)) or "\\" in origin or len(start) > 2000:
+        return False
+    if _START_BAD.search(start):
         return False
     u, port = _split(origin)
     if u is None or u.scheme not in ("http", "https") or u.path or u.query or u.fragment or u.username or u.password:
@@ -90,7 +96,9 @@ def build_plan(mode, origin, start, work):
                                           "maxDepth": 5, "maxChildren": 50, "threadCount": 2, "processForm": True,
                                           "postForm": active, "parseGit": False, "parseSVNEntries": False,
                                           "parseRobotsTxt": True, "parseSitemapXml": True}},
-        {"type": "passiveScan-wait", "parameters": {"maxDuration": PASSIVE_WAIT_MINUTES}},
+        # wait until every fetched page is passively scanned: a wait cut short would leave pages unchecked that the
+        # sites tree still lists as visited (final review C1); the unit's deadline bounds it, and fails the run
+        {"type": "passiveScan-wait", "parameters": {"maxDuration": 0}},
         # the pages fetched so far: before the attack, so attack variants never count as visited (R2-H3)
         {"type": "export", "parameters": {"type": "yaml", "source": "sitestree", "fileName": work + "/sites.yaml"}},
     ]
@@ -100,7 +108,8 @@ def build_plan(mode, origin, start, work):
             "threadPerHost": 2, "delayInMs": 0, "handleAntiCSRFTokens": True, "injectPluginIdInHeader": True}})
     jobs.append({"type": "report", "parameters": {"template": "traditional-json", "reportDir": work,
                                                   "reportFile": "report.json"}})
-    env = {"contexts": [{"name": "target", "urls": [start], "includePaths": ["\\Q" + origin + "\\E(/.*)?"],
+    # ZAP adds each context URL to the scope as a pattern (url + ".*"): the origin root, never the start URL (M1)
+    env = {"contexts": [{"name": "target", "urls": [origin + "/"], "includePaths": ["\\Q" + origin + "\\E(/.*)?"],
                          "excludePaths": []}],
            "parameters": {"failOnError": True, "failOnWarning": False, "progressToStdout": False}}
     return json.dumps({"env": env, "jobs": jobs})
@@ -218,14 +227,20 @@ def _yaml_value(v):
 
 
 def parse_visited(text, origin):
-    """Path templates of the pages ZAP fetched, from its sites-tree YAML export (a node with a statusCode was
-    requested; a parent node without one wasn't). None when there are too many to judge fixes by."""
+    """"METHOD /path-template" of the pages ZAP fetched and got a real answer for, from its sites-tree YAML export:
+    a node with a statusCode was requested (a parent node without one wasn't), and only 2xx/3xx counts — a 403/429
+    from a firewall or a 5xx outage isn't a page the scan could check (final review I1/I2). None when there are too
+    many to judge fixes by."""
     out, node = set(), {}
 
     def flush():
-        url = node.get("url")
-        if url and node.get("statusCode") and under_origin(url, origin):
-            out.add(web_path(url[len(origin):] or "/"))
+        url, method = node.get("url"), node.get("method") or "GET"
+        try:
+            status = int(node.get("statusCode") or 0)
+        except ValueError:
+            status = 0
+        if url and 200 <= status < 400 and under_origin(url, origin) and _METHOD.fullmatch(method):
+            out.add(f"{method} {web_path(url[len(origin):] or '/')}")
 
     for line in str(text or "").splitlines():
         s = line.strip()
@@ -234,6 +249,8 @@ def parse_visited(text, origin):
             node = {}
         elif s.startswith("url:"):
             node["url"] = _yaml_value(s[4:])
+        elif s.startswith("method:"):
+            node["method"] = _yaml_value(s[len("method:"):])
         elif s.startswith("statusCode:"):
             node["statusCode"] = _yaml_value(s[len("statusCode:"):])
     flush()

@@ -185,3 +185,162 @@ def test_install_real_tarballs(tmp_path, monkeypatch):
     trees = pack.tool_trees(str(root), man)
     assert pack.integrity_problem(str(root / "runner"), [str(zap / "zap-2.17.1.jar"), str(jre / "bin" / "java")],
                                   None, uids=(0, os.geteuid()), trees=trees) is None
+
+
+# ── Task 6: the plan, argv and report parser ──────────────────────────────────────────────────────────────────
+from orchestratia_agent.scanning import web_scans as ws  # noqa: E402
+
+FIX = os.path.join(os.path.dirname(__file__), "fixtures", "scan")
+ORIGIN = "http://qa.example.test:18080"
+PATH_CASES = [("/invoices/42/pdf", "/invoices/{n}/pdf"), ("/u/3f2a6c1e-0b7d-4c5e-9f1a-2b3c4d5e6f70", "/u/{uuid}"),
+              ("/reset/AbCdEfGhIjKlMnOpQrStUvWxYz012345", "/reset/{token}"), ("/a?b=1", "/a"), ("", "/"),
+              ("/static/0123456789abcdef0123/app.js", "/static/{hex}/app.js"), ("/a/b/", "/a/b/"),
+              ("/x#frag", "/x")]      # the hub's PATH_CASES (scan-web-runs-test.py), verbatim
+
+
+@pytest.mark.parametrize("raw,want", PATH_CASES)
+def test_path_template_matches_the_hub(raw, want):
+    assert ws.path_template(raw) == want
+
+
+def test_clamp_rate():
+    assert ws.clamp_rate({"rate": 9999}) == 50 and ws.clamp_rate({"rate": 20}) == 20 and ws.clamp_rate({}) == 50
+    assert ws.clamp_rate({"rate": "x"}) == 50 and ws.clamp_rate({"rate": 0}) == 1 and ws.clamp_rate(None) == 50
+
+
+def test_origin_ok():
+    assert ws.origin_ok("https://qa.example.com", "https://qa.example.com/", "qa.example.com")
+    assert ws.origin_ok("https://qa.example.com:8443", "https://qa.example.com:8443/app/", "qa.example.com")
+    assert ws.origin_ok("https://[2001:db8::5]", "https://[2001:db8::5]/", "2001:db8::5")
+    assert not ws.origin_ok("https://evil.example", "https://evil.example/", "qa.example.com")
+    assert not ws.origin_ok("javascript:alert(1)", "javascript:alert(1)/", "qa.example.com")
+    assert not ws.origin_ok("https://qa.example.com", "https://qa.example.com.evil/", "qa.example.com")
+    assert not ws.origin_ok("https://qa.example.com/x", "https://qa.example.com/x/", "qa.example.com")   # not an origin
+    assert not ws.origin_ok("https://qa.example.com\\E.*\\Q", "https://qa.example.com\\E.*\\Q/", "qa.example.com")
+
+
+def _jobs(plan):
+    return {j["type"]: j for j in json.loads(plan)["jobs"]}, [j["type"] for j in json.loads(plan)["jobs"]]
+
+
+def test_passive_plan_never_attacks():
+    plan = ws.build_plan("passive", "https://qa.example.com", "https://qa.example.com/", "/w")
+    jobs, order = _jobs(plan)
+    assert "activeScan" not in jobs and "activeScan" not in plan
+    assert jobs["spider"]["parameters"]["postForm"] is False and jobs["spider"]["parameters"]["maxDuration"] == 10
+    assert jobs["passiveScan-config"]["parameters"]["disableAllRules"] is False
+    assert jobs["passiveScan-config"]["parameters"]["maxAlertsPerRule"] == 1000
+    ctx = json.loads(plan)["env"]["contexts"][0]
+    assert ctx["includePaths"] == ["\\Qhttps://qa.example.com\\E(/.*)?"] and ctx["urls"] == ["https://qa.example.com/"]
+    assert jobs["export"]["parameters"] == {"type": "yaml", "source": "sitestree", "fileName": "/w/sites.yaml"}
+    assert order.index("export") == order.index("passiveScan-wait") + 1          # R2-H3
+    assert jobs["report"]["parameters"]["template"] == "traditional-json"
+
+
+def test_active_plan():
+    jobs, order = _jobs(ws.build_plan("active", "https://qa.example.com", "https://qa.example.com/", "/w"))
+    assert jobs["activeScan"]["parameters"]["maxScanDurationInMins"] == 60
+    assert jobs["passiveScan-config"]["parameters"]["disableAllRules"] is True      # Ruling 3
+    assert jobs["spider"]["parameters"]["postForm"] is True
+    assert order.index("export") < order.index("activeScan")                      # attack URLs stay out (R2-H3)
+    with pytest.raises(ValueError):
+        ws.build_plan("attack", "https://qa.example.com", "https://qa.example.com/", "/w")
+
+
+def test_hosts_file():
+    assert ws.hosts_file("qa.example.com", "203.0.113.9") == "203.0.113.9 qa.example.com\n"
+    assert ws.hosts_file("203.0.113.9", "203.0.113.9") == "203.0.113.9 203.0.113.9\n"
+    for bad in ("a b", "x\nevil", "", "-x"):
+        with pytest.raises(ValueError):
+            ws.hosts_file(bad, "203.0.113.9")
+
+
+def test_zap_argv():
+    argv = ws.zap_argv("/j/bin/java", "/z", "/w", "/w/plan.json", "/w/hosts", 9999)
+    s = " ".join(argv)
+    assert argv[0] == "/j/bin/java" and "-cmd" in argv and "-silent" in argv and "-notel" in argv
+    assert "network.ratelimit.rules.rule(0).reqsPerSec=50" in argv and "network.ratelimit.rules.rule(0).groupBy=RULE" in argv
+    assert "network.localServers.mainProxy.port=0" in argv and "network.localServers.mainProxy.address=127.0.0.1" in argv
+    assert "oast.callback.localaddr=127.0.0.1" in argv and "database.recoverylog=false" in argv
+    assert "-XX:+ExitOnOutOfMemoryError" in argv and "-Xmx1280m" in argv and "-Djdk.net.hosts.file=/w/hosts" in argv
+    assert argv[argv.index("-autorun") + 1] == "/w/plan.json" and argv[argv.index("-installdir") + 1] == "/z"
+    assert not any(a in s for a in ("-quickurl", "-addonupdate", "-daemon", "-addoninstall"))
+
+
+def _report():
+    with open(os.path.join(FIX, "zap-report.json")) as f:
+        return f.read()
+
+
+def test_parse_report_real_fixture():
+    findings, capped = ws.parse_report(_report(), ORIGIN, "web.passive", "zap 2.17.1")
+    assert findings and capped == []
+    rules = {f["rule_id"] for f in findings}
+    assert {"zap:10202", "zap:10038-1", "zap:10010"} <= rules
+    for f in findings:
+        assert f["location"]["kind"] == "url" and f["location"]["url"].startswith("/") and "<" not in f["description"]
+        assert f["scan_id"] == "web.passive" and f["severity"] in ("high", "medium", "low", "info")
+    root = [f for f in findings if f["rule_id"] == "zap:10202" and f["location"]["url"] == "/"]
+    assert root, "an instance on the bare origin (no trailing slash) or / counts (R2-L3)"
+    cookie = [f for f in findings if f["rule_id"] == "zap:10010"]
+    assert cookie and all(f["evidence"].startswith("cookie ") or f["evidence"] == "" for f in cookie)
+
+
+def _alert(pid, uris, risk="2", conf="2", count=None, ev="e", ref=None):
+    return {"pluginid": pid.split("-")[0], "alertRef": pid, "alert": "A", "name": "Name <b>x</b>", "riskcode": risk,
+            "confidence": conf, "desc": "<p>Desc</p>", "reference": ref or "<p>https://owasp.org/x</p><p>ftp://no</p>",
+            "cweid": "79", "wascid": "8", "count": str(count if count is not None else len(uris)),
+            "instances": [{"uri": u, "method": "GET", "param": "", "attack": "", "evidence": ev} for u in uris]}
+
+
+def _rep(alerts):
+    return json.dumps({"site": [{"@name": ORIGIN, "alerts": alerts}]})
+
+
+def test_parse_report_rules():
+    text = _rep([_alert("40012", [ORIGIN + "/a/1", ORIGIN + "/a/2", ORIGIN + "/a/3?x=1", "http://evil.example/a/1"]),
+                 _alert("10000", [ORIGIN + "/z"], conf="0"),
+                 _alert("10001", [ORIGIN + f"/p{i}/x" for i in range(51)]),
+                 _alert("10002", [ORIGIN + "/one"], count=1000),
+                 _alert("10010", [ORIGIN + "/c"], ev="Set-Cookie: sid=abc123; Path=/"),
+                 _alert("3", [ORIGIN + "/s"], ev="JSESSIONID=XYZ"),
+                 _alert("10062", [ORIGIN + "/pii"], ev="4111111111111111"),
+                 _alert("10003", [ORIGIN + "/r"], risk="3")])
+    findings, capped = ws.parse_report(text, ORIGIN, "web.passive", "zap 2.17.1")
+    by = {}
+    for f in findings:
+        by.setdefault(f["rule_id"], []).append(f)
+    assert [f["location"]["url"] for f in by["zap:40012"]] == ["/a/{n}"]          # one template; other origin dropped
+    assert "zap:10000" not in by                                                    # false positive skipped
+    assert len(by["zap:10001"]) == 50 and "zap:10001" in capped                     # over 50 keys
+    assert "zap:10002" in capped                                                     # count hit maxAlertsPerRule (R2-M3)
+    assert by["zap:10010"][0]["evidence"] == "cookie sid"
+    assert by["zap:3"][0]["evidence"] == "session value (masked)"
+    assert by["zap:10062"][0]["evidence"] == "card number (masked)"
+    assert by["zap:10003"][0]["severity"] == "high" and by["zap:40012"][0]["severity"] == "medium"
+    f = by["zap:40012"][0]
+    assert f["title"] == "Name x" and f["description"] == "Desc" and f["references"]["cwe"] == [79]
+    assert f["references"]["urls"] == ["https://owasp.org/x"]
+
+
+def test_parse_report_bad_input():
+    assert ws.parse_report("not json", ORIGIN, "web.passive", "v") == ([], [])
+    assert ws.parse_report(json.dumps({"site": "x"}), ORIGIN, "web.passive", "v") == ([], [])
+
+
+def test_parse_visited_real_sites_tree():
+    with open(os.path.join(FIX, "zap-sites.yaml")) as f:
+        v = ws.parse_visited(f.read(), ORIGIN)
+    assert v is not None and "/a/{n}" in v and "/" in v and "/search" in v and "/r" in v
+    assert "/a" not in v                                       # a parent node never requested (no statusCode)
+
+
+def test_parse_visited_masks_and_caps(monkeypatch):
+    tree = ("- node: Sites\n  children:\n  - node: GET:x\n    url: " + ORIGIN + "/invite/abcdefghij12\n"
+            "    method: GET\n    statusCode: 200\n  - node: GET:y\n    url: 'http://other.example/y'\n"
+            "    method: GET\n    statusCode: 200\n")
+    v = ws.parse_visited(tree, ORIGIN)
+    assert v is not None and not any("abcdefghij12" in p for p in v) and v and all(p.startswith("/invite/") for p in v)
+    monkeypatch.setattr(ws, "MAX_VISITED", 0)
+    assert ws.parse_visited(tree, ORIGIN) is None
+    assert ws.parse_visited(":::not yaml", ORIGIN) in (None, [])

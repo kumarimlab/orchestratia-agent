@@ -1,0 +1,47 @@
+- node: Sites
+  children:
+  - node: http://qa.example.test:18080
+    url: http://qa.example.test:18080
+    method: GET
+    responseLength: 427
+    statusCode: 200
+    children:
+    - node: GET:/
+      url: http://qa.example.test:18080/
+      method: GET
+      responseLength: 427
+      statusCode: 200
+    - node: a
+      url: http://qa.example.test:18080/a
+      method: GET
+      children:
+      - node: GET:1
+        url: http://qa.example.test:18080/a/1
+        method: GET
+        responseLength: 427
+        statusCode: 200
+      - node: GET:2
+        url: http://qa.example.test:18080/a/2
+        method: GET
+        responseLength: 427
+        statusCode: 200
+    - node: GET:r
+      url: http://qa.example.test:18080/r
+      method: GET
+      responseLength: 133
+      statusCode: 302
+    - node: GET:robots.txt
+      url: http://qa.example.test:18080/robots.txt
+      method: GET
+      responseLength: 427
+      statusCode: 200
+    - node: GET:search(q)
+      url: http://qa.example.test:18080/search?q=ZAP
+      method: GET
+      responseLength: 427
+      statusCode: 200
+    - node: GET:sitemap.xml
+      url: http://qa.example.test:18080/sitemap.xml
+      method: GET
+      responseLength: 427
+      statusCode: 200

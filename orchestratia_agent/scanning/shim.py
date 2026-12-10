@@ -469,13 +469,23 @@ def _clean_target(t):
 def _clean_verify(v):
     if not isinstance(v, dict):
         return None
-    return {"path": _str_or_none(v.get("path")), "body": _str_or_none(v.get("body"))}
+    out = {"path": _str_or_none(v.get("path")), "body": _str_or_none(v.get("body"))}
+    # a site file is fetched where the attack goes (hub plan 2C-2b R1): one scheme, certificate not checked
+    if v.get("scheme") in ("https", "http"):
+        out["scheme"] = v["scheme"]
+    if isinstance(v.get("check_cert"), bool):
+        out["check_cert"] = v["check_cert"]
+    return out
 
 
 def _clean_web(w):
-    """The web scan's mode, origin and start URL (hub plan 2C-2): strings or None, re-checked by web_main."""
+    """The web scan's mode, origin and start URL (hub plan 2C-2), plus whether the address itself is proved and the
+    site file to re-check (plan 2C-2b): typed values or None, re-checked by web_main."""
     w = w if isinstance(w, dict) else {}
-    return {k: _str_or_none(w.get(k)) for k in ("mode", "origin", "start")}
+    out = {k: _str_or_none(w.get(k)) for k in ("mode", "origin", "start")}
+    out["ip_proved"] = w.get("ip_proved") if isinstance(w.get("ip_proved"), bool) else None
+    out["site_file"] = _clean_verify(w.get("site_file"))
+    return out
 
 
 def clean_header(hdr):
@@ -531,8 +541,9 @@ def _result(ok, reason, status=None, scheme=None):
     return {"ok": ok, "status": status, "scheme": scheme, "reason": reason}
 
 
-def _fetch(scheme, address, host, port, path, expected, deadline):
-    """One GET of `path` from `address`, sent with Host: <host>; never follows a redirect."""
+def _fetch(scheme, address, host, port, path, expected, deadline, check_cert=True):
+    """One GET of `path` from `address`, sent with Host: <host>; never follows a redirect. check_cert=False: the
+    site file is fetched as ZAP will attack, which doesn't check certificates either (hub plan 2C-2b R1)."""
     port = port or (443 if scheme == "https" else 80)
     left = lambda: max(0.1, deadline - time.monotonic())        # noqa: E731
     try:
@@ -545,7 +556,7 @@ def _fetch(scheme, address, host, port, path, expected, deadline):
         if scheme == "https":
             ctx = ssl.create_default_context()
             name = None if netpolicy._parse(host) is not None else host
-            if name is None:                                      # a bare IP: the key is the proof, not the cert
+            if name is None or not check_cert:                    # a bare IP: the key is the proof, not the cert
                 ctx.check_hostname, ctx.verify_mode = False, ssl.CERT_NONE
             sock.settimeout(left())
             try:
@@ -588,7 +599,7 @@ def _fetch(scheme, address, host, port, path, expected, deadline):
             pass
 
 
-def verify_target(target, verify, schemes=("https", "http"), address_ok=None):
+def verify_target(target, verify, schemes=("https", "http"), address_ok=None, check_cert=True):
     """Does `target.address` serve the expected key at the expected path for `target.host`? The inputs are
     checked again here, whatever the runner and launcher did: a global address, the fixed path, a plain
     host (revision 2, M11)."""
@@ -604,7 +615,7 @@ def verify_target(target, verify, schemes=("https", "http"), address_ok=None):
     deadline = time.monotonic() + VERIFY_DEADLINE_S
     out = None
     for scheme in schemes:
-        out = _fetch(scheme, address, host, target.get("port"), verify["path"], verify["body"], deadline)
+        out = _fetch(scheme, address, host, target.get("port"), verify["path"], verify["body"], deadline, check_cert)
         if out["reason"] not in ("connect_failed", "tls_error") or time.monotonic() >= deadline:
             break
     return out
@@ -671,6 +682,7 @@ def _preflight(scheme, address, host, port, deadline):
 
 
 REPORT_MAX = 64 * 1024 * 1024
+SITE_FILE_GONE = "the site file is no longer on the site"
 ZAP_VERSION = "zap 2.17.1"
 
 
@@ -686,6 +698,17 @@ def web_main(hdr, spec):
         end("failed", "the runner refused this web address", known)
     if spec.id == "web.active" and not sandbox.attack_allowed():
         end("failed", "this runner doesn't allow attack scans", known)
+    ip_proved = web.get("ip_proved") is not False      # an old hub never says: it only sent IP-proved attacks
+    if spec.id == "web.active" and not ip_proved:
+        # hub plan 2C-2b (S5, S8): only the site is proved, so its file is fetched again before any attack, from this
+        # sandbox and address, exactly where ZAP will go: the origin's scheme and port, certificate not checked
+        if not web.get("site_file"):
+            end("failed", "the hub sent no proof for this attack scan", known)
+        o = urllib.parse.urlsplit(origin)
+        res = verify_target({"address": address, "host": host, "port": o.port or (443 if o.scheme == "https" else 80)},
+                            web["site_file"], schemes=(o.scheme,), check_cert=False, address_ok=lambda a: a == address)
+        if res["reason"] != "token_ok":
+            end("failed", f"{SITE_FILE_GONE} ({res['reason']})", known)
     java, jar = hdr["tools"].get("jre"), hdr["tools"].get("zap")
     if not java or not jar or not os.path.isfile(java) or not os.path.isfile(jar):
         end("failed", "ZAP isn't installed on this runner", known)
@@ -702,7 +725,7 @@ def web_main(hdr, spec):
     except ValueError:
         end("failed", "the runner refused this host name", known)
     with open(plan, "w") as fh:
-        fh.write(web_scans.build_plan(mode, origin, start, work))
+        fh.write(web_scans.build_plan(mode, origin, start, work, ip_proved=ip_proved))
     env = {"PATH": "/usr/bin:/bin", "HOME": work, "TMPDIR": os.path.join(work, "tmp"), "LANG": "C.UTF-8"}
     argv = web_scans.zap_argv(java, os.path.dirname(jar), work, plan, hosts, web_scans.clamp_rate(hdr.get("limits")))
     deadline = time.monotonic() + max(60, spec.timeout_s - 120)
@@ -801,7 +824,10 @@ def target_main(hdr, spec):
 
 def verify_main(hdr):
     known = hdr["known"]
-    res = verify_target(hdr.get("target"), hdr.get("verify"))
+    v = hdr.get("verify") or {}
+    # a site file (hub plan 2C-2b R1): only the attack origin's scheme, as the hub says; a key file: https then http
+    kw = {"schemes": (v["scheme"],), "check_cert": v.get("check_cert", True)} if v.get("scheme") else {}
+    res = verify_target(hdr.get("target"), v, **kw)
     emit({"type": "meta", "tool_version": "orchestratia", "data_as_of": None, "manifests_scanned": [], "verify": res})
     if res["reason"] == "pinning_not_enforced":
         end("failed", PINNING_OFF, known)

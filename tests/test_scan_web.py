@@ -127,6 +127,10 @@ def test_capability_advertises_web_scans(monkeypatch):
     st["tools"] = {"zap": "/z/zap-2.17.1.jar", "jre": "/j/bin/java"}
     cap = pack._capability()
     assert "web.passive" in cap["scans"] and "web.active" not in cap["scans"] and cap["allow_attack"] is False
+    monkeypatch.setattr(pack.sandbox, "runner_current", lambda: (True, "ok"))
+    assert pack._capability()["attack_site_file"] is True              # hub plan 2C-2b (S11)
+    monkeypatch.setattr(pack.sandbox, "runner_current", lambda: (False, "out of date"))
+    assert pack._capability()["attack_site_file"] is False             # R9: a stale root-owned shim never gets one
     monkeypatch.setattr(pack, "allows_attack", lambda *a, **k: True)
     cap = pack._capability()
     assert "web.active" in cap["scans"] and cap["allow_attack"] is True
@@ -522,8 +526,14 @@ def test_run_to_deadline_keeps_tool_output_off_stdout(tmp_path, capfd):
 def test_clean_header_keeps_web_strings_only():
     hdr = shim.clean_header({"scan_id": "web.passive", "web": {"mode": "passive", "origin": "https://a.b",
                                                               "start": "https://a.b/", "x": 1}})
-    assert hdr["web"] == {"mode": "passive", "origin": "https://a.b", "start": "https://a.b/"}
-    assert shim.clean_header({"scan_id": "x", "web": {"origin": 5}})["web"] == {"mode": None, "origin": None, "start": None}
+    assert hdr["web"] == {"mode": "passive", "origin": "https://a.b", "start": "https://a.b/", "ip_proved": None,
+                          "site_file": None}
+    assert shim.clean_header({"scan_id": "x", "web": {"origin": 5}})["web"] == {
+        "mode": None, "origin": None, "start": None, "ip_proved": None, "site_file": None}
+    got = shim.clean_header({"scan_id": "x", "web": {"ip_proved": "yes", "site_file": {"path": 5}}})["web"]
+    assert got["ip_proved"] is None and got["site_file"] == {"path": None, "body": None}
+    got = shim.clean_header({"scan_id": "x", "web": {"ip_proved": False, "site_file": {"path": "/p", "body": "b"}}})["web"]
+    assert got["ip_proved"] is False and got["site_file"] == {"path": "/p", "body": "b"}
 
 
 def _tls_server(tmp_path, respond=b"HTTP/1.1 500 Oops\r\nContent-Length: 0\r\n\r\n"):
@@ -695,3 +705,92 @@ def test_basic_tls_has_an_overall_deadline():
                      deadline_s=2)
     assert time.monotonic() - t0 < 4
     srv.close()
+
+
+# ── hub plan 2C-2b: the site file and the cloud-metadata rule ──────────────────
+def test_active_plan_metadata_rule_follows_the_ip_proof():
+    jobs, _ = _jobs(ws.build_plan("active", "https://qa.example.com", "https://qa.example.com/", "/w", ip_proved=False))
+    assert jobs["activeScan"]["policyDefinition"] == {"rules": [{"id": 90034, "threshold": "off"}]}
+    assert "policyDefinition" not in jobs["activeScan"]["parameters"]
+    jobs, _ = _jobs(ws.build_plan("active", "https://qa.example.com", "https://qa.example.com/", "/w", ip_proved=True))
+    assert "policyDefinition" not in jobs["activeScan"]
+    jobs, _ = _jobs(ws.build_plan("passive", "https://qa.example.com", "https://qa.example.com/", "/w", ip_proved=False))
+    assert "activeScan" not in jobs
+
+
+TOKEN = "t" * 43
+SITE = {"path": f"/.well-known/orchestratia-verify/{TOKEN}", "body": f"{TOKEN}.{'b' * 43}"}
+
+
+def _active(**web):
+    return _whdr("web.active", web={**WEB, "mode": "active", **web})
+
+
+def _zap_recorder(zap):
+    def run(argv, deadline, env, log_path, grace=10):
+        zap.append(json.loads(open(argv[argv.index("-autorun") + 1]).read()))
+        return _fake_zap(report_text=_report_for_origin())(argv, deadline, env, log_path)
+    return run
+
+
+def test_web_main_rechecks_the_site_file_at_the_attack_origin(web_env, monkeypatch, capsys):
+    zap, seen = [], []
+    monkeypatch.setattr(shim.target_scans, "run_to_deadline", _zap_recorder(zap))
+    monkeypatch.setattr(shim, "verify_target", lambda t, v, **k: (seen.append((t, v, k)),
+                                                                 shim._result(False, "token_mismatch", 200, "https"))[1])
+    with pytest.raises(shim.Done):
+        shim.web_main(_active(ip_proved=False, site_file=SITE), catalog.get("web.active"))
+    _, end = _end_line(capsys)
+    assert end["status"] == "failed" and shim.SITE_FILE_GONE in end["error"] and not zap
+    t, v, k = seen[0]
+    assert t == {"address": "93.184.215.14", "host": "qa.example.com", "port": 443} and v == SITE
+    assert k["schemes"] == ("https",) and k["check_cert"] is False                  # R1: exactly where ZAP goes
+    assert k["address_ok"]("93.184.215.14") and not k["address_ok"]("93.184.215.15")
+    monkeypatch.setattr(shim, "verify_target", lambda t, v, **k: shim._result(True, "token_ok", 200, "https"))
+    shim.ended = False
+    with pytest.raises(shim.Done):
+        shim.web_main(_active(ip_proved=False, site_file=SITE), catalog.get("web.active"))
+    assert _end_line(capsys)[1]["status"] == "done"
+    active = [j for j in zap[0]["jobs"] if j["type"] == "activeScan"][0]
+    assert active["policyDefinition"]["rules"] == [{"id": 90034, "threshold": "off"}]
+
+
+def test_web_main_rechecks_on_a_non_default_port(web_env, monkeypatch, capsys):
+    seen = []
+    monkeypatch.setattr(shim.target_scans, "run_to_deadline", _zap_recorder([]))
+    monkeypatch.setattr(shim, "verify_target", lambda t, v, **k: seen.append((t, k)) or shim._result(True, "token_ok"))
+    web = {"mode": "active", "origin": "http://qa.example.com:8080", "start": "http://qa.example.com:8080/"}
+    with pytest.raises(shim.Done):
+        shim.web_main(_whdr("web.active", web={**web, "ip_proved": False, "site_file": SITE}), catalog.get("web.active"))
+    capsys.readouterr()
+    assert seen[0][0]["port"] == 8080 and seen[0][1]["schemes"] == ("http",)
+
+
+def test_web_main_attack_proof_rules(web_env, monkeypatch, capsys):
+    zap, called = [], []
+    monkeypatch.setattr(shim.target_scans, "run_to_deadline", _zap_recorder(zap))
+    monkeypatch.setattr(shim, "verify_target", lambda *a, **k: called.append(a) or shim._result(True, "token_ok"))
+    with pytest.raises(shim.Done):
+        shim.web_main(_active(ip_proved=False), catalog.get("web.active"))
+    _, end = _end_line(capsys)
+    assert end["status"] == "failed" and "no proof" in end["error"] and not zap
+    for web in ({"ip_proved": True}, {}):          # IP-proved, or an old hub that never says (plan Ruling 5)
+        shim.ended = False
+        with pytest.raises(shim.Done):
+            shim.web_main(_active(**web), catalog.get("web.active"))
+        assert _end_line(capsys)[1]["status"] == "done"
+        assert "policyDefinition" not in [j for j in zap[-1]["jobs"] if j["type"] == "activeScan"][0]
+    assert not called                              # no re-check without a site file
+
+
+def test_runner_refuses_a_malformed_site_file(monkeypatch, tmp_path):
+    for web, ok_ in (({"ip_proved": False, "site_file": {"path": "/etc/passwd", "body": "x"}}, False),
+                     ({"ip_proved": "no", "site_file": SITE}, False),
+                     ({"ip_proved": False, "site_file": SITE}, True)):
+        posted, launched = [], []
+        r = _webrunner(monkeypatch, tmp_path, posted, launched)
+        asyncio.run(r.handle(_wmsg("web.active", web={**WEB, "mode": "active", **web})))
+        refused = posted[0][1].get("refused", "")
+        assert (refused == "") is ok_, (web, refused)
+        if not ok_:
+            assert "this runner refuses" in refused and not launched

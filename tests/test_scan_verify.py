@@ -285,3 +285,110 @@ def test_root_daemon_runs_the_same_network_checks(monkeypatch):
         sandbox.launch_argv(RID, spec, allow="93.184.215.14")
     monkeypatch.setattr(netpolicy, "is_local", lambda a: False)
     assert "IPAddressAllow=93.184.215.14" in props(sandbox.launch_argv(RID, spec, allow="93.184.215.14"))
+
+
+# ── the site file at the attack origin (hub plan 2C-2b, R1) ───────────────────
+def _tls_body_server(tmp_path, body):
+    import ssl
+    import subprocess
+    key, crt = tmp_path / "k.pem", tmp_path / "c.pem"
+    subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", str(key), "-out", str(crt),
+                    "-days", "1", "-subj", "/CN=self.signed"], check=True, capture_output=True)
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.load_cert_chain(str(crt), str(key))
+    srv = socket.socket()
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(4)
+    resp = b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s" % (len(body), body)
+
+    def loop():
+        for _ in range(4):
+            try:
+                c, _ = srv.accept()
+                s = ctx.wrap_socket(c, server_side=True)
+                s.recv(4096)
+                s.sendall(resp)
+                s.close()
+            except OSError:
+                pass
+    threading.Thread(target=loop, daemon=True).start()
+    return srv
+
+
+def test_fetch_at_the_attack_origin_ignores_the_certificate(tmp_path, monkeypatch):
+    monkeypatch.setattr(shim, "_pinning_enforced", lambda family: True)
+    srv = _tls_body_server(tmp_path, BODY.encode())
+    target = {"address": "127.0.0.1", "host": "qa.example.com", "port": srv.getsockname()[1]}
+    out = shim.verify_target(target, {"path": PATH, "body": BODY}, schemes=("https",), check_cert=False,
+                             address_ok=lambda a: True)
+    assert out["reason"] == "token_ok" and out["scheme"] == "https", out
+    out = shim.verify_target(target, {"path": PATH, "body": BODY}, schemes=("https",), address_ok=lambda a: True)
+    assert out["reason"] == "tls_error", out          # the default still checks it, and one scheme means no fallback
+    srv.close()
+
+
+def test_verify_main_follows_the_hub_scheme(monkeypatch, capsys):
+    calls = []
+    monkeypatch.setattr(shim, "verify_target", lambda t, v, **k: calls.append(k) or {
+        "ok": True, "status": 200, "scheme": "http", "reason": "token_ok"})
+    base = {"scan_id": "target.verify", "target": {"address": "93.184.215.14", "host": "qa.example.com", "port": 80},
+            "known": []}
+    for verify, want in (({"path": PATH, "body": BODY, "scheme": "http", "check_cert": False},
+                          {"schemes": ("http",), "check_cert": False}),
+                         ({"path": PATH, "body": BODY}, {})):
+        shim.ended = False
+        with pytest.raises(shim.Done):
+            shim.verify_main(shim.clean_header({**base, "verify": verify}))
+        assert calls[-1] == want, calls
+    capsys.readouterr()
+
+
+def _net_runner(monkeypatch, tmp_path, posted, procs):
+    from orchestratia_agent.scanning import runner as rn
+
+    class Hub:
+        async def post(self, path, body):
+            posted.append((path, body))
+            return 200
+
+    class Proc:
+        def __init__(self):
+            out = (json.dumps({"type": "meta", "tool_version": "orchestratia",
+                               "verify": {"ok": True, "status": 200, "scheme": "http", "reason": "token_ok"}}) + "\n"
+                   + json.dumps({"type": "end", "status": "done", "error": None}) + "\n").encode()
+            self.stdout = asyncio.StreamReader()
+            self.stdout.feed_data(out)
+            self.stdout.feed_eof()
+            self.stdin = _Stdin()
+            self.returncode = 0
+
+        async def wait(self):
+            return 0
+
+    async def fake_launch(argv):
+        procs.append(Proc())
+        return procs[-1]
+
+    (tmp_path / "shim.py").write_text("")
+    monkeypatch.setattr(rn.pack, "integrity_problem", lambda *a, **k: None)
+    monkeypatch.setattr(rn.netpolicy, "is_local", lambda a: False)
+    rn._SWEEP_DONE.set()
+    return rn.ScanRunner(Hub(), tc=None, launch=fake_launch, support=lambda: (True, "ok"),
+                         stop=lambda rid: asyncio.sleep(0, True), sessions=lambda sid: None, runner_dir=str(tmp_path))
+
+
+def test_runner_forwards_the_site_file_scheme(monkeypatch, tmp_path):
+    for verify, ok_ in (({"path": PATH, "body": BODY, "scheme": "http", "check_cert": False}, True),
+                        ({"path": PATH, "body": BODY, "scheme": "ftp", "check_cert": False}, False),
+                        ({"path": PATH, "body": BODY, "scheme": "https", "check_cert": "no"}, False)):
+        posted, procs = [], []
+        r = _net_runner(monkeypatch, tmp_path, posted, procs)
+        asyncio.run(r.handle({"type": "scan_run", "run_id": RID, "scan_id": "target.verify", "session_id": None,
+                              "target": {"address": "93.184.215.14", "host": "qa.example.com", "port": 80},
+                              "verify": verify, "params": {}}))
+        if ok_:
+            hdr = json.loads(procs[0].stdin.data.split(b"\n")[0])
+            assert hdr["verify"] == verify and hdr["target"]["port"] == 80, hdr
+        else:
+            done = [b for p, b in posted if p.endswith("/complete")]
+            assert not procs and done[0]["verify"]["reason"] == "refused_address", posted

@@ -85,7 +85,10 @@ def under_origin(uri, origin):
     return isinstance(uri, str) and (uri == origin or uri.startswith(origin + "/") or uri.startswith(origin + "?"))
 
 
-def build_plan(mode, origin, start, work):
+METADATA_RULE = 90034      # Cloud Metadata Potentially Exposed: sends other Host headers to the pinned address
+
+
+def build_plan(mode, origin, start, work, ip_proved=True):
     if mode not in ("passive", "active"):
         raise ValueError("unknown web scan mode")
     active = mode == "active"
@@ -103,9 +106,14 @@ def build_plan(mode, origin, start, work):
         {"type": "export", "parameters": {"type": "yaml", "source": "sitestree", "fileName": work + "/sites.yaml"}},
     ]
     if active:
-        jobs.append({"type": "activeScan", "parameters": {
+        job = {"type": "activeScan", "parameters": {
             "context": "target", "maxRuleDurationInMins": ACTIVE_RULE_MINUTES, "maxScanDurationInMins": ACTIVE_MINUTES,
-            "threadPerHost": 2, "delayInMs": 0, "handleAntiCSRFTokens": True, "injectPluginIdInHeader": True}})
+            "threadPerHost": 2, "delayInMs": 0, "handleAntiCSRFTokens": True, "injectPluginIdInHeader": True}}
+        if not ip_proved:
+            # hub plan 2C-2b (S9): only the site is proved, so the address may serve other tenants; this rule's other
+            # Host headers would reach them. ZAP's automation framework reads policyDefinition beside parameters.
+            job["policyDefinition"] = {"rules": [{"id": METADATA_RULE, "threshold": "off"}]}
+        jobs.append(job)
     jobs.append({"type": "report", "parameters": {"template": "traditional-json", "reportDir": work,
                                                   "reportFile": "report.json"}})
     # ZAP adds each context URL to the scope as a pattern (url + ".*"): the origin root, never the start URL (M1)

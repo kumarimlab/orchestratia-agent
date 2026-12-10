@@ -198,6 +198,12 @@ def web_problem(msg, target, runner_dir, trusted_uids):
     want = "active" if msg.get("scan_id") == "web.active" else "passive"
     if web.get("mode") != want or not web_scans.origin_ok(web.get("origin"), web.get("start"), target.get("host")):
         return "the hub sent a web address this runner refuses"
+    if "ip_proved" in web and not isinstance(web.get("ip_proved"), bool):
+        return "the hub sent a web address this runner refuses"
+    sf = web.get("site_file")
+    if sf is not None and (want != "active" or not isinstance(sf, dict)
+                           or not netpolicy.verify_ok(sf.get("path"), sf.get("body"))):
+        return "the hub sent a site file this runner refuses"     # hub plan 2C-2b
     if want == "active" and not sandbox.attack_allowed():
         return ("this runner doesn't allow attack scans; its owner can allow them with "
                 "sudo orchestratia scanners install --allow-attack")
@@ -775,6 +781,12 @@ class ScanRunner:
                 or not netpolicy.host_ok(target.get("host"), address)
                 or (spec.id == "target.verify" and not netpolicy.verify_ok(verify.get("path"), verify.get("body")))):
             return "failed", "the hub sent an address or path this runner refuses", refused
+        site = {}
+        if "scheme" in verify or "check_cert" in verify:
+            # a site file, fetched where the attack goes (hub plan 2C-2b R1): one scheme, a bool for the certificate
+            if verify.get("scheme") not in ("https", "http") or not isinstance(verify.get("check_cert"), bool):
+                return "failed", "the hub sent an address or path this runner refuses", refused
+            site = {"scheme": verify["scheme"], "check_cert": verify["check_cert"]}
         if await asyncio.to_thread(netpolicy.is_local, address):
             return "failed", "that address belongs to this runner; use a runner-local target", refused
         try:
@@ -790,7 +802,7 @@ class ScanRunner:
             log.error(f"scan {rid}: scanner pack integrity check failed: {why}")
             return "failed", "the scanner pack's files aren't root-owned and protected on this server", None
         hdr = {"scan_id": spec.id, "target": {"address": address, "host": target.get("host"), "port": target.get("port")},
-               "verify": {"path": verify.get("path"), "body": verify.get("body")}, "known": []}
+               "verify": {"path": verify.get("path"), "body": verify.get("body"), **site}, "known": []}
         box = {}
         try:
             await _SWEEP_DONE.wait()

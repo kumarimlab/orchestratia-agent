@@ -54,6 +54,10 @@ CATALOG = {s.id: s for s in (
     ScanSpec("target.verify", "Address ownership check",
              ("serves this target's key at /.well-known/orchestratia-verify/<token>",),
              "light", "host_port", "orchestratia", 30, "128M", "seconds", network=True),
+    # hub plan 2D: a test user's login, checked from the sandbox (three requests, no ZAP)
+    ScanSpec("target.login", "Test user login",
+             ("logs a test user in and opens the logged-in check page",),
+             "light", "url", "orchestratia", 60, "128M", "seconds", network=True),
 )}
 
 

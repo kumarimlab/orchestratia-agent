@@ -11,9 +11,9 @@ import urllib.parse
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 try:                                                                  # installed layout
-    import masking, netpolicy  # noqa: E401
+    import masking, netpolicy, web_login  # noqa: E401
 except ImportError:                                                   # package layout (tests)
-    from orchestratia_agent.scanning import masking, netpolicy  # noqa: E401
+    from orchestratia_agent.scanning import masking, netpolicy, web_login  # noqa: E401
 
 WEB_RATE_CEILING = 50              # requests a second per run; no setting can exceed it (plan 2C-2)
 MAX_PER_RULE = 50                  # distinct (method, path template, param) per rule; more and the rule is capped
@@ -85,10 +85,37 @@ def under_origin(uri, origin):
     return isinstance(uri, str) and (uri == origin or uri.startswith(origin + "/") or uri.startswith(origin + "?"))
 
 
+# hub plan 2D R2: the one grammar of an excluded path (the hub's scan_identities.EXCLUDE_PATH / EXCLUDE_WORD); an
+# entry outside it refuses the run — never skipped, or an attack would hit a path the owner excluded
+EXCLUDE_PATH = re.compile(r"/[A-Za-z0-9._~!$&()*+,;=:@%/-]{1,199}")
+EXCLUDE_WORD = re.compile(r"[A-Za-z0-9_.~-]{2,60}")
+MAX_EXCLUDES = 64                                   # the hub's 50, the login paths and the logout words
+# Ruling A + review I8: a run as a test user never follows a logout link
+AUTH_EXCLUDES = ("logout", "log-out", "log_out", "logoff", "signout", "sign-out", "sign_out")
+
+
+def exclude_patterns(origin, exclude, auth):
+    """ZAP excludePaths (Java regexes, matched case-insensitively against the whole URL) from typed entries: a path
+    excludes itself and what is under it, a word anything after the origin's "/" — never the host (R8). Raises
+    ValueError on an entry outside the grammar."""
+    entries = list(exclude or []) + (list(AUTH_EXCLUDES) if auth else [])
+    if len(entries) > MAX_EXCLUDES:
+        raise ValueError("too many excluded paths")
+    out = []
+    for p in entries:
+        if isinstance(p, str) and EXCLUDE_PATH.fullmatch(p):
+            out.append("\\Q" + origin + p + "\\E(?:[/?#].*)?")
+        elif isinstance(p, str) and EXCLUDE_WORD.fullmatch(p):
+            out.append("\\Q" + origin + "/\\E.*\\Q" + p + "\\E.*")
+        else:
+            raise ValueError("an excluded path outside the grammar")
+    return list(dict.fromkeys(out))
+
+
 METADATA_RULE = 90034      # Cloud Metadata Potentially Exposed: sends other Host headers to the pinned address
 
 
-def build_plan(mode, origin, start, work, ip_proved=True):
+def build_plan(mode, origin, start, work, ip_proved=True, exclude=(), auth=False):
     if mode not in ("passive", "active"):
         raise ValueError("unknown web scan mode")
     active = mode == "active"
@@ -118,7 +145,7 @@ def build_plan(mode, origin, start, work, ip_proved=True):
                                                   "reportFile": "report.json"}})
     # ZAP adds each context URL to the scope as a pattern (url + ".*"): the origin root, never the start URL (M1)
     env = {"contexts": [{"name": "target", "urls": [origin + "/"], "includePaths": ["\\Q" + origin + "\\E(/.*)?"],
-                         "excludePaths": []}],
+                         "excludePaths": exclude_patterns(origin, exclude, auth)}],
            "parameters": {"failOnError": True, "failOnWarning": False, "progressToStdout": False}}
     return json.dumps({"env": env, "jobs": jobs})
 
@@ -141,7 +168,9 @@ def zap_argv(java, zap_dir, work, plan_path, hosts_path, rate):
            "oast.callback.localaddr=127.0.0.1",
            rule + "description=orchestratia", rule + "enabled=true", rule + "matchStr=.*", rule + "regex=true",
            rule + f"reqsPerSec={rate}", rule + "groupBy=RULE",
-           "database.recoverylog=false", "database.response.bodysize=1048576"]       # bounded disk (R2-M5)
+           "database.recoverylog=false", "database.response.bodysize=1048576",       # bounded disk (R2-M5)
+           # hub plan 2D R7: the User-Agent the sandbox logged in with, so a UA-bound session holds for ZAP too
+           "network.connection.defaultUserAgent=" + web_login.UA]
     argv = [java, "-Xmx1280m", "-XX:+ExitOnOutOfMemoryError", "-XX:MaxDirectMemorySize=256m",
             "-XX:ReservedCodeCacheSize=128m", "-XX:-UsePerfData", "-Djava.awt.headless=true",
             "-Djava.io.tmpdir=" + work + "/tmp", "-Duser.home=" + work, "-Djdk.net.hosts.file=" + hosts_path,
@@ -234,7 +263,7 @@ def _yaml_value(v):
     return v
 
 
-def parse_visited(text, origin):
+def parse_visited(text, origin, ok_3xx=True):
     """"METHOD /path-template" of the pages ZAP fetched and got a real answer for, from its sites-tree YAML export:
     a node with a statusCode was requested (a parent node without one wasn't), and only 2xx/3xx counts — a 403/429
     from a firewall or a 5xx outage isn't a page the scan could check (final review I1/I2). None when there are too
@@ -247,7 +276,8 @@ def parse_visited(text, origin):
             status = int(node.get("statusCode") or 0)
         except ValueError:
             status = 0
-        if url and 200 <= status < 400 and under_origin(url, origin) and _METHOD.fullmatch(method):
+        # hub plan 2D R7: logged in, a redirect is most likely to the login page — not a page checked as the user
+        if url and 200 <= status < (400 if ok_3xx else 300) and under_origin(url, origin) and _METHOD.fullmatch(method):
             out.add(f"{method} {web_path(url[len(origin):] or '/')}")
 
     for line in str(text or "").splitlines():

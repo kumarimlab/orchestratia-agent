@@ -669,6 +669,9 @@ def _capability():
             # agent 0.38.1 (hub plan 2C-2b): the site file is fetched at the attack origin and re-checked before an
             # attack, and rule 90034 stays off without the IP proof; only while the root-owned shim is this code (R9)
             "attack_site_file": sandbox.runner_current()[0],
+            # agent 0.39.0 (hub plan 2D): logs test users in inside the sandbox; only while the root-owned shim is this
+            # code, or the shim would drop the login and scan logged out (review I4)
+            "web_auth": sandbox.runner_current()[0],
             # so the hub never approves this runner for a target that is the runner itself (plan 2B)
             "local_addresses": netpolicy.local_addresses()}
 

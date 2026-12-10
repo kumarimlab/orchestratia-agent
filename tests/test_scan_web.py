@@ -527,9 +527,11 @@ def test_clean_header_keeps_web_strings_only():
     hdr = shim.clean_header({"scan_id": "web.passive", "web": {"mode": "passive", "origin": "https://a.b",
                                                               "start": "https://a.b/", "x": 1}})
     assert hdr["web"] == {"mode": "passive", "origin": "https://a.b", "start": "https://a.b/", "ip_proved": None,
-                          "site_file": None}
+                          "site_file": None, "exclude": []}
     assert shim.clean_header({"scan_id": "x", "web": {"origin": 5}})["web"] == {
-        "mode": None, "origin": None, "start": None, "ip_proved": None, "site_file": None}
+        "mode": None, "origin": None, "start": None, "ip_proved": None, "site_file": None, "exclude": []}
+    got = shim.clean_header({"scan_id": "x", "web": {"exclude": ["/a", 5, None, "w"]}})["web"]
+    assert got["exclude"] == ["/a", "w"]                       # hub plan 2D: strings only; the grammar is checked later
     got = shim.clean_header({"scan_id": "x", "web": {"ip_proved": "yes", "site_file": {"path": 5}}})["web"]
     assert got["ip_proved"] is None and got["site_file"] == {"path": None, "body": None}
     got = shim.clean_header({"scan_id": "x", "web": {"ip_proved": False, "site_file": {"path": "/p", "body": "b"}}})["web"]

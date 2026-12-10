@@ -10,7 +10,7 @@ import re
 import shutil
 import time
 
-from . import catalog, masking, netpolicy, pack, sandbox, web_scans
+from . import catalog, masking, netpolicy, pack, sandbox, web_login, web_scans
 from . import launch as launch_codes
 
 log = logging.getLogger("orchestratia.scan")
@@ -69,6 +69,18 @@ class HubClient:
         async with httpx.AsyncClient(timeout=60, verify=self.verify) as c:
             r = await c.post(f"{self.base}/api/v1{path}", json=body, headers={"X-API-Key": self.key})
             return r.status_code
+
+    async def fetch(self, path, body):
+        """POST and read a JSON answer: (status, dict or None). The one-time credentials fetch (hub plan 2D); the
+        answer is never logged."""
+        import httpx
+        async with httpx.AsyncClient(timeout=30, verify=self.verify) as c:
+            r = await c.post(f"{self.base}/api/v1{path}", json=body, headers={"X-API-Key": self.key})
+            try:
+                data = r.json() if r.status_code == 200 else None
+            except ValueError:
+                data = None
+            return r.status_code, data if isinstance(data, dict) else None
 
 
 def _mc(v, n):
@@ -162,7 +174,17 @@ def _clean_meta(meta):
             "data_as_of": asof if isinstance(asof, str) and len(asof) <= 32 else None,
             "manifests_scanned": [_mc(m, 512) for m in ms if isinstance(m, str)][:200]
             if isinstance(ms, list) else [],
-            "scope": _clean_scope(meta.get("scope")), "verify": _clean_verify(meta.get("verify"))}
+            "scope": _clean_scope(meta.get("scope")), "verify": _clean_verify(meta.get("verify")),
+            "login": _clean_login(meta.get("login"))}
+
+
+def _clean_login(v):
+    """A login outcome from the sandbox (hub plan 2D): a fixed reason code and an HTTP status, nothing else."""
+    if not isinstance(v, dict) or v.get("reason") not in web_login.REASONS or not isinstance(v.get("ok"), bool):
+        return None
+    st = v.get("status")
+    return {"ok": v["ok"], "reason": v["reason"],
+            "status": st if isinstance(st, int) and not isinstance(st, bool) and 0 <= st <= 999 else None}
 
 
 TARGET_SCANS = ("net.ports", "web.tls", "web.passive", "web.active")
@@ -192,12 +214,94 @@ def _disk_free():
         return 0
 
 
+_PATH_BAD = re.compile(r"[\s\"'<>\\^`{|}]|\$\{")
+_FIELD = re.compile(r"[A-Za-z0-9_.:\[\]-]{1,64}")
+_TOKEN_PATH = re.compile(r"[A-Za-z0-9_-]{1,64}(?:\.[A-Za-z0-9_-]{1,64}){0,4}")
+LOGIN_REFUSED = "the hub sent a login this runner refuses"
+OUT_OF_DATE_AUTH = ("this runner's scanner copy is out of date, so it can't log a test user in; its owner runs "
+                    "sudo orchestratia scanners install")
+
+
+def _login_path_ok(p):
+    return (isinstance(p, str) and p.startswith("/") and not p.startswith("//") and len(p) <= 500
+            and not _PATH_BAD.search(p) and all(0x21 <= ord(c) < 0x7f for c in p))
+
+
+def auth_problem(auth):
+    """The hub's typed login (plan 2D), re-checked here as the hub's scan_identities checks it; the reason or None."""
+    if not isinstance(auth, dict):
+        return LOGIN_REFUSED
+    tok, label, login, check = auth.get("token"), auth.get("label"), auth.get("login"), auth.get("check")
+    if not (isinstance(tok, str) and 20 <= len(tok) <= 100 and isinstance(label, str) and 0 < len(label) <= 60
+            and isinstance(login, dict) and isinstance(check, dict)):
+        return LOGIN_REFUSED
+    st = check.get("status")
+    if not (_login_path_ok(check.get("path")) and isinstance(st, int) and not isinstance(st, bool) and 200 <= st <= 399):
+        return LOGIN_REFUSED
+    if login.get("kind") not in ("form", "json") or not _login_path_ok(login.get("path")):
+        return LOGIN_REFUSED
+    if login["kind"] == "form":
+        if not all(login.get(k) is None or (isinstance(login.get(k), str) and _FIELD.fullmatch(login[k]))
+                   for k in ("username_field", "password_field")):
+            return LOGIN_REFUSED
+        return None
+    body, token = login.get("body"), login.get("token")
+    if token is not None and not (isinstance(token, str) and _TOKEN_PATH.fullmatch(token)):
+        return LOGIN_REFUSED
+    try:
+        parsed = json.loads(body) if isinstance(body, str) and len(body) <= 2000 else None
+    except ValueError:
+        parsed = None
+    seen = set()
+
+    def walk(n):
+        if isinstance(n, dict):
+            for v in n.values():
+                walk(v)
+        elif isinstance(n, list):
+            for v in n:
+                walk(v)
+        elif n in ("{username}", "{password}"):
+            seen.add(n)
+    walk(parsed)
+    return None if isinstance(parsed, dict) and seen == {"{username}", "{password}"} else LOGIN_REFUSED
+
+
+def _exclude_problem(web, auth):
+    ex = web.get("exclude", [])
+    if not isinstance(ex, list):
+        return "the hub sent an excluded path this runner can't apply"
+    try:
+        web_scans.exclude_patterns(web.get("origin") or "", ex, auth)
+    except ValueError:
+        return "the hub sent an excluded path this runner can't apply"      # R2: never skipped
+    return None
+
+
+def login_problem(msg, target):
+    """target.login (hub plan 2D): a typed login and a web origin on the target's host; no ZAP needed."""
+    web = msg.get("web") if isinstance(msg.get("web"), dict) else {}
+    if not web_scans.origin_ok(web.get("origin"), web.get("start"), target.get("host")):
+        return "the hub sent a web address this runner refuses"
+    if not isinstance(msg.get("auth"), dict):
+        return "the hub sent no login to test"
+    return auth_problem(msg["auth"])
+
+
 def web_problem(msg, target, runner_dir, trusted_uids):
     """Why this runner won't start a web scan, or None (hub plan 2C-2 Task 7)."""
     web = msg.get("web") if isinstance(msg.get("web"), dict) else {}
     want = "active" if msg.get("scan_id") == "web.active" else "passive"
     if web.get("mode") != want or not web_scans.origin_ok(web.get("origin"), web.get("start"), target.get("host")):
         return "the hub sent a web address this runner refuses"
+    auth = msg.get("auth")
+    if auth is not None:
+        why = auth_problem(auth)                    # review M7: only a reason returns early; the checks go on
+        if why:
+            return why
+    why = _exclude_problem(web, auth is not None)
+    if why:
+        return why
     if "ip_proved" in web and not isinstance(web.get("ip_proved"), bool):
         return "the hub sent a web address this runner refuses"
     sf = web.get("site_file")
@@ -358,6 +462,7 @@ class ScanRunner:
         self._unclean = set()
         self._other = asyncio.Semaphore(2)     # per runner, created inside the running loop
         self._web = asyncio.Semaphore(1)       # one ZAP at a time (hub plan 2C-2): it needs 2 GB
+        self._latest_auth = {}                 # run id -> the newest `auth` a re-dispatch sent (hub plan 2D, M1)
 
     def _now(self):
         return self.clock() if self.clock is not None else asyncio.get_running_loop().time()
@@ -389,6 +494,8 @@ class ScanRunner:
                 body["dropped"] = meta["dropped"]           # findings not uploaded, per severity
             if meta["verify"] is not None:
                 body["verify"] = meta["verify"]
+            if meta["login"] is not None:
+                body["login"] = meta["login"]
             await self.hub.post(f"/server/security/runs/{rid}/complete", body)
         except Exception:
             log.exception(f"scan {rid}: could not report completion ({status}) to the hub")
@@ -415,18 +522,21 @@ class ScanRunner:
             log.error(f"scan {rid}: refused — this run's sandbox could not be cleaned up earlier")
             return
         if rid in self.tasks:
+            if isinstance(msg.get("auth"), dict):
+                self._latest_auth[rid] = msg["auth"]   # a re-dispatch's fresh token, for the waiting run (M1)
             log.warning(f"scan {rid}: duplicate scan_run ignored")
             return
         task = asyncio.current_task()
         self.tasks[rid] = task
         try:
-            if str(msg.get("scan_id")) in TARGET_SCANS:
+            if str(msg.get("scan_id")) in TARGET_SCANS + ("target.login",):
                 await self._handle_target(rid, msg)
                 return
             await self._handle(rid, msg)
         finally:
             if self.tasks.get(rid) is task:
                 self.tasks.pop(rid, None)
+                self._latest_auth.pop(rid, None)
 
     async def _handle(self, rid, msg):
         try:
@@ -697,6 +807,17 @@ class ScanRunner:
                 why = "the scanner pack isn't installed on this server"
             else:
                 why = await asyncio.to_thread(web_problem, msg, target, self.runner_dir, self.trusted_uids)
+        elif why is None and spec.id == "target.login":
+            if not os.path.isfile(os.path.join(self.runner_dir, "shim.py")):
+                why = "the scanner pack isn't installed on this server"
+            else:
+                why = login_problem(msg, target)
+            if why is None:
+                # review M7: the shim receives a password; its files must be root-owned like target.verify's
+                bad = await asyncio.to_thread(pack.integrity_problem, self.runner_dir, [], None, self.trusted_uids)
+                if bad:
+                    log.error(f"scan {rid}: scanner pack integrity check failed: {bad}")
+                    why = "the scanner pack's files aren't root-owned and protected on this server"
         elif why is None:
             # the pack check code scans and target.verify make before every launch, here too (final review I6):
             # the tool itself (naabu, or the testssl tree) must be root-owned and protected
@@ -712,6 +833,8 @@ class ScanRunner:
                     if bad:
                         log.error(f"scan {rid}: scanner pack integrity check failed: {bad}")
                         why = "the scanner pack's files aren't root-owned and protected on this server"
+        if why is None and isinstance(msg.get("auth"), dict) and not sandbox.runner_current()[0]:
+            why = OUT_OF_DATE_AUTH                      # hub plan 2D R7: an old shim would drop the login
         if why is not None and not ack:
             ack = {"refused": why[:200]}               # the hub fails the run with the real reason (final review I3)
         meta, status = None, "failed"
@@ -720,6 +843,19 @@ class ScanRunner:
             if spec.id in WEB_SCANS:
                 await slots.enter_async_context(self._web)        # the web slot first, then a general one
             await slots.enter_async_context(self._other)
+            creds = None
+            if why is None and isinstance(msg.get("auth"), dict):
+                # D14 (hub plan 2D): the one-time token, traded while the run is still dispatched — before the ack.
+                # A re-dispatch may have brought a fresher token while this run waited for its slot (review M1).
+                token = (self._latest_auth.get(rid) or msg["auth"]).get("token")
+                try:
+                    st, creds = await self.hub.fetch(f"/server/security/runs/{rid}/credentials", {"token": token})
+                except Exception:
+                    st, creds = 0, None
+                if st != 200 or not isinstance(creds, dict) or not all(
+                        isinstance(creds.get(k), str) and 0 < len(creds[k]) <= 1024 for k in ("username", "password")):
+                    why, creds = "the hub refused this runner the test user's credentials", None
+                    ack = {"refused": why}
             try:
                 if await self.hub.post(f"/server/security/runs/{rid}/ack", ack) != 200:
                     log.info(f"scan {rid}: hub refused the ack; not running")
@@ -743,8 +879,15 @@ class ScanRunner:
                                                       "port": target.get("port")},
                        "limits": msg.get("limits") if isinstance(msg.get("limits"), dict) else {},
                        "scan": msg.get("scan") if isinstance(msg.get("scan"), dict) else {},
-                       "web": msg.get("web") if spec.id in WEB_SCANS and isinstance(msg.get("web"), dict) else None,
+                       "web": msg.get("web") if spec.id in WEB_SCANS + ("target.login",)
+                       and isinstance(msg.get("web"), dict) else None,                # R4: the login test too
                        "tools": pack.tool_paths(), "known": []}
+                if creds is not None:
+                    a = msg["auth"]
+                    hdr["auth"] = {"label": a["label"], "login": a["login"], "check": a["check"],
+                                   "username": creds["username"], "password": creds["password"]}
+                    hdr["known"] = [creds["username"], creds["password"]]
+                creds = None
                 box = {}
                 state = {"phase": "scanning", "message": f"running {spec.id} in the sandbox"}
                 keepalive = asyncio.ensure_future(self._keepalive(rid, state))   # long scans (final review I2)

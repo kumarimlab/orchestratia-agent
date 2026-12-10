@@ -19,7 +19,7 @@ def ok(n, c, d=""):
 
 CODE = {"code.secrets", "code.deps", "code.agent"}
 ok("the code scans, the target scans and the ownership check",
-   set(catalog.CATALOG) == CODE | {"net.ports", "web.tls", "web.passive", "web.active", "target.verify"},
+   set(catalog.CATALOG) == CODE | {"net.ports", "web.tls", "web.passive", "web.active", "target.verify", "target.login"},
    sorted(catalog.CATALOG))
 ok("code scans are impact none, target repo, no network",
    all(catalog.get(i).impact == "none" and catalog.get(i).target == "repo" and not catalog.get(i).network for i in CODE))

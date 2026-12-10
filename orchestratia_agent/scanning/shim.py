@@ -22,10 +22,10 @@ import urllib.parse
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))     # -I drops the script dir
 try:                                                                  # installed layout
-    import catalog, code_agent, masking, netpolicy, parsers, sandbox, target_scans, web_scans  # noqa: E401
+    import catalog, code_agent, masking, netpolicy, parsers, sandbox, target_scans, web_login, web_scans  # noqa: E401
 except ImportError:                                                   # package layout (tests)
     sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
-    from orchestratia_agent.scanning import catalog, code_agent, masking, netpolicy, parsers, sandbox, target_scans, web_scans  # noqa: E401
+    from orchestratia_agent.scanning import catalog, code_agent, masking, netpolicy, parsers, sandbox, target_scans, web_login, web_scans  # noqa: E401
 
 MAX_FINDINGS, HEADER_MAX = 5000, 64 * 1024
 SEVERITY_RANK = {s: i for i, s in enumerate(("critical", "high", "medium", "low", "info"))}
@@ -485,7 +485,19 @@ def _clean_web(w):
     out = {k: _str_or_none(w.get(k)) for k in ("mode", "origin", "start")}
     out["ip_proved"] = w.get("ip_proved") if isinstance(w.get("ip_proved"), bool) else None
     out["site_file"] = _clean_verify(w.get("site_file"))
+    ex = w.get("exclude")
+    out["exclude"] = [p for p in ex if isinstance(p, str)] if isinstance(ex, list) else []      # hub plan 2D
     return out
+
+
+def _clean_auth(a):
+    """A test user's login and credentials (hub plan 2D): typed values or None; the runner checked their shape."""
+    if not isinstance(a, dict):
+        return None
+    out = {k: a.get(k) for k in ("label", "login", "check", "username", "password")}
+    ok = all(isinstance(out[k], str) for k in ("label", "username", "password")) \
+        and isinstance(out["login"], dict) and isinstance(out["check"], dict)
+    return out if ok else None
 
 
 def clean_header(hdr):
@@ -500,7 +512,7 @@ def clean_header(hdr):
             "target": _clean_target(hdr.get("target")), "verify": _clean_verify(hdr.get("verify")),
             "limits": hdr.get("limits") if isinstance(hdr.get("limits"), dict) else {},
             "scan": hdr.get("scan") if isinstance(hdr.get("scan"), dict) else {},
-            "web": _clean_web(hdr.get("web"))}
+            "web": _clean_web(hdr.get("web")), "auth": _clean_auth(hdr.get("auth"))}
 
 
 # ── the target ownership check (hub plan 2B, Task 6) ──────────────────────────
@@ -684,6 +696,17 @@ def _preflight(scheme, address, host, port, deadline):
 REPORT_MAX = 64 * 1024 * 1024
 SITE_FILE_GONE = "the site file is no longer on the site"
 ZAP_VERSION = "zap 2.17.1"
+LOGGED_OUT = "logged out during the scan; add the logout path to the excluded paths"
+STOPPED_ANSWERING = "the site stopped answering at the end of the scan, so the login couldn't be confirmed"
+LOGIN_DEADLINE_S = 30
+LOGIN_WORDS = {"login_page": "the login page didn't answer", "no_form": "no login form with a password field",
+               "form_offsite": "the login form sends the password to another site",
+               "form_get": "the login form sends the password in the address", "login_failed": "the login was refused",
+               "no_session": "the site set no session", "no_token": "the login answer has no token at that path",
+               "not_logged_in": "the check page didn't open after the login",
+               "check_open": "the check page opens even when logged out", "redirect_offsite":
+               "the login page redirects to another site", "connect_failed": "the site didn't answer",
+               "tls_error": "the TLS handshake failed", "timeout": "the login timed out"}
 
 
 def web_main(hdr, spec):
@@ -715,6 +738,19 @@ def web_main(hdr, spec):
     u = urllib.parse.urlsplit(origin)
     if not _preflight(u.scheme, address, host, u.port, time.monotonic() + PREFLIGHT_S):
         end("failed", "the site didn't answer", known)
+    auth, session, env_auth, exclude = hdr.get("auth"), None, {}, list(web.get("exclude") or [])
+    if auth:
+        # hub plan 2D: log the test user in from here, over the pinned address, before ZAP starts
+        try:
+            session = web_login.login(origin, address, auth["login"], auth["check"], auth["username"],
+                                      auth["password"], time.monotonic() + LOGIN_DEADLINE_S)
+        except web_login.LoginFailed as e:
+            emit({"type": "meta", "tool_version": ZAP_VERSION, "data_as_of": None, "manifests_scanned": [],
+                  "scope": None, "login": {"ok": False, "reason": e.reason, "status": e.status}})
+            end("failed", f"could not log in as {auth['label']}: {LOGIN_WORDS.get(e.reason, 'the login failed')}", known)
+        known.extend(session.secrets())              # the session is masked like the password (§10.2 4)
+        env_auth = session.zap_env(host)
+        exclude += [p for p in session.login_paths if p not in exclude]     # R10: never attack its own login
     work = tempfile.mkdtemp(prefix="web-", dir=os.environ.get("TMPDIR") or None)
     for d in ("tmp", "home"):
         os.makedirs(os.path.join(work, d))
@@ -725,8 +761,12 @@ def web_main(hdr, spec):
     except ValueError:
         end("failed", "the runner refused this host name", known)
     with open(plan, "w") as fh:
-        fh.write(web_scans.build_plan(mode, origin, start, work, ip_proved=ip_proved))
-    env = {"PATH": "/usr/bin:/bin", "HOME": work, "TMPDIR": os.path.join(work, "tmp"), "LANG": "C.UTF-8"}
+        try:
+            fh.write(web_scans.build_plan(mode, origin, start, work, ip_proved=ip_proved, exclude=exclude,
+                                          auth=bool(auth)))
+        except ValueError:
+            end("failed", "the runner can't apply an excluded path the hub sent", known)
+    env = {"PATH": "/usr/bin:/bin", "HOME": work, "TMPDIR": os.path.join(work, "tmp"), "LANG": "C.UTF-8", **env_auth}
     argv = web_scans.zap_argv(java, os.path.dirname(jar), work, plan, hosts, web_scans.clamp_rate(hdr.get("limits")))
     deadline = time.monotonic() + max(60, spec.timeout_s - 120)
     timed_out, rc = target_scans.run_to_deadline(argv, deadline, env, os.path.join(work, "zap.log"))
@@ -745,16 +785,51 @@ def web_main(hdr, spec):
     findings, capped = web_scans.parse_report(text, origin, spec.id, ZAP_VERSION)
     try:
         with open(os.path.join(work, "sites.yaml"), encoding="utf-8", errors="replace") as fh:
-            visited = web_scans.parse_visited(fh.read(32 * 1024 * 1024), origin)
+            visited = web_scans.parse_visited(fh.read(32 * 1024 * 1024), origin, ok_3xx=not auth)   # R7
     except OSError:
         visited = None                                     # nothing to judge fixes by
+    if visited is not None and known:
+        # R10: a logged-in page path may hold the username; masked before it leaves, then re-templated
+        visited = sorted({f"{v.split(' ', 1)[0]} {web_scans.path_template(masking.mask_text(v.split(' ', 1)[1], known)[0])}"
+                          for v in visited})
+    login, why_end = None, None
+    if session is not None:
+        state = web_login.still_logged_in(origin, address, auth["check"], session, time.monotonic() + LOGIN_DEADLINE_S)
+        login = {"ok": state == "ok", "reason": {"ok": "login_ok", "logged_out": "logged_out"}.get(state, "connect_failed"),
+                 "status": None}
+        why_end = None if state == "ok" else (LOGGED_OUT if state == "logged_out" else STOPPED_ANSWERING)
     scope = {"mode": "tool", "history": False, "reachable": True, "visited": visited, "capped": capped}
-    emit({"type": "meta", "tool_version": ZAP_VERSION, "data_as_of": None, "manifests_scanned": [], "scope": scope})
+    meta = {"type": "meta", "tool_version": ZAP_VERSION, "data_as_of": None, "manifests_scanned": [], "scope": scope}
+    if login is not None:
+        meta["login"] = login
+    emit(meta)
     for f in findings[:MAX_FINDINGS]:
         masking.mask_finding(f, known)
         emit({"type": "finding", "finding": f})
+    if why_end:
+        end("failed", why_end, known)                     # Review Focus 5: what it found went up; it isn't done
     if len(findings) > MAX_FINDINGS:
         end("truncated", "over 5,000 findings; the rest were dropped", known)
+    end("done", None, known)
+
+
+def login_main(hdr):
+    """target.login (hub plan 2D): log the test user in from this sandbox and report the typed result. A run that
+    could test the login ends done whatever the answer: the answer is the result."""
+    known = hdr["known"]
+    address, host, _ = _network_checks(hdr)
+    web, auth = hdr.get("web") or {}, hdr.get("auth")
+    if not auth or not web_scans.origin_ok(web.get("origin"), web.get("start"), host):
+        end("failed", "the runner refused this login test", known)
+    try:
+        session = web_login.login(web["origin"], address, auth["login"], auth["check"], auth["username"],
+                                  auth["password"], time.monotonic() + LOGIN_DEADLINE_S)
+        known.extend(session.secrets())
+        result = {"ok": True, "reason": "login_ok", "status": None}
+    except web_login.LoginFailed as e:
+        result = {"ok": False, "reason": e.reason, "status": e.status}
+    emit({"type": "meta", "tool_version": "orchestratia", "data_as_of": None, "manifests_scanned": [], "scope": None,
+          "login": result})
     end("done", None, known)
 
 
@@ -853,6 +928,8 @@ def main():
             verify_main(hdr)
         if spec.id in ("web.passive", "web.active"):
             web_main(hdr, spec)
+        if spec.id == "target.login":
+            login_main(hdr)
         target_main(hdr, spec)
     work = tempfile.mkdtemp(prefix="scan-", dir=os.environ.get("TMPDIR") or None)
     src = os.path.join(work, "src")

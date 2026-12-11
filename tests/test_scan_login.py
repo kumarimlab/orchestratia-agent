@@ -265,10 +265,15 @@ def test_exclusions_match_what_they_name_and_never_the_site():
         assert bool(path.fullmatch(ORIGIN + url)) is hit, url
 
 
-def test_zap_argv_sends_the_login_user_agent():
+def test_the_login_sends_zaps_own_user_agent():
+    """R7: ZAP ignored a -config User-Agent in the 2D sandbox run and sent its built-in default, so the login sends
+    that default instead; it is pinned with ZAP (the network add-on's ConnectionOptions.DEFAULT_DEFAULT_USER_AGENT)."""
     from orchestratia_agent.scanning import web_login
+    assert shim.ZAP_VERSION == "zap 2.17.1"                                           # a ZAP bump revisits the UA
+    assert web_login.UA == ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) "
+                            "Chrome/141.0.0.0 Safari/537.36")
     argv = web_scans.zap_argv("/j", "/z", "/w", "/w/plan.json", "/w/hosts", 20)
-    assert "network.connection.defaultUserAgent=" + web_login.UA in argv            # R7
+    assert not any("defaultUserAgent" in a for a in argv)                             # no override that ZAP ignores
 
 
 def test_parse_visited_counts_redirects_only_logged_out():

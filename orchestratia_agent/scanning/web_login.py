@@ -18,9 +18,11 @@ BODY_MAX = 1024 * 1024
 MAX_REDIRECTS = 3
 REASONS = ("login_ok", "login_page", "no_form", "form_offsite", "form_get", "login_failed", "no_session", "no_token",
            "not_logged_in", "check_open", "logged_out", "redirect_offsite", "connect_failed", "tls_error", "timeout")
-# R7: ZAP is started with the same User-Agent (network.connection.defaultUserAgent), so a session bound to the
-# client's UA holds for both the login here and every request ZAP sends.
-UA = "Mozilla/5.0 (X11; Linux x86_64) orchestratia-web/1"
+# R7: the login sends ZAP 2.17.1's own default User-Agent (its network add-on's DEFAULT_DEFAULT_USER_AGENT), so a
+# session bound to the client's UA holds for every request ZAP sends; the 2D sandbox run showed ZAP ignores a -config
+# override. Pinned with ZAP: a ZAP upgrade revisits it (tests/test_scan_login.py).
+UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) "
+      "Chrome/141.0.0.0 Safari/537.36")
 
 
 class LoginFailed(Exception):

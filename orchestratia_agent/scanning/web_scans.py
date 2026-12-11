@@ -11,9 +11,9 @@ import urllib.parse
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 try:                                                                  # installed layout
-    import masking, netpolicy, web_login  # noqa: E401
+    import masking, netpolicy  # noqa: E401
 except ImportError:                                                   # package layout (tests)
-    from orchestratia_agent.scanning import masking, netpolicy, web_login  # noqa: E401
+    from orchestratia_agent.scanning import masking, netpolicy  # noqa: E401
 
 WEB_RATE_CEILING = 50              # requests a second per run; no setting can exceed it (plan 2C-2)
 MAX_PER_RULE = 50                  # distinct (method, path template, param) per rule; more and the rule is capped
@@ -168,9 +168,7 @@ def zap_argv(java, zap_dir, work, plan_path, hosts_path, rate):
            "oast.callback.localaddr=127.0.0.1",
            rule + "description=orchestratia", rule + "enabled=true", rule + "matchStr=.*", rule + "regex=true",
            rule + f"reqsPerSec={rate}", rule + "groupBy=RULE",
-           "database.recoverylog=false", "database.response.bodysize=1048576",       # bounded disk (R2-M5)
-           # hub plan 2D R7: the User-Agent the sandbox logged in with, so a UA-bound session holds for ZAP too
-           "network.connection.defaultUserAgent=" + web_login.UA]
+           "database.recoverylog=false", "database.response.bodysize=1048576"]       # bounded disk (R2-M5)
     argv = [java, "-Xmx1280m", "-XX:+ExitOnOutOfMemoryError", "-XX:MaxDirectMemorySize=256m",
             "-XX:ReservedCodeCacheSize=128m", "-XX:-UsePerfData", "-Djava.awt.headless=true",
             "-Djava.io.tmpdir=" + work + "/tmp", "-Duser.home=" + work, "-Djdk.net.hosts.file=" + hosts_path,

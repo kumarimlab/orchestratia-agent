@@ -750,7 +750,6 @@ def web_main(hdr, spec):
             end("failed", f"could not log in as {auth['label']}: {LOGIN_WORDS.get(e.reason, 'the login failed')}", known)
         known.extend(session.secrets())              # the session is masked like the password (§10.2 4)
         env_auth = session.zap_env(host)
-        exclude += [p for p in session.login_paths if p not in exclude]     # R10: never attack its own login
     work = tempfile.mkdtemp(prefix="web-", dir=os.environ.get("TMPDIR") or None)
     for d in ("tmp", "home"):
         os.makedirs(os.path.join(work, d))
@@ -763,7 +762,7 @@ def web_main(hdr, spec):
     with open(plan, "w") as fh:
         try:
             fh.write(web_scans.build_plan(mode, origin, start, work, ip_proved=ip_proved, exclude=exclude,
-                                          auth=bool(auth)))
+                                          auth=bool(auth), login_paths=session.login_paths if session else ()))
         except ValueError:
             end("failed", "the runner can't apply an excluded path the hub sent", known)
     env = {"PATH": "/usr/bin:/bin", "HOME": work, "TMPDIR": os.path.join(work, "tmp"), "LANG": "C.UTF-8", **env_auth}

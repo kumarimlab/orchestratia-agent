@@ -94,28 +94,48 @@ MAX_EXCLUDES = 64                                   # the hub's 50, the login pa
 AUTH_EXCLUDES = ("logout", "log-out", "log_out", "logoff", "signout", "sign-out", "sign_out")
 
 
-def exclude_patterns(origin, exclude, auth):
+def _login_pattern(origin, path, start_path):
+    """The test user's own login path (R10), excluded as the hub gave it (final review I1): any query or fragment
+    dropped, quoted as it is; None for the root or the start page, which would leave nothing to scan."""
+    if not isinstance(path, str):
+        return None
+    p = path.split("#", 1)[0].split("?", 1)[0].rstrip("/")
+    if not p.startswith("/") or "\\E" in p or any(ord(c) < 0x21 or ord(c) == 0x7f for c in p):
+        return None
+    if start_path == p or start_path.startswith(p + "/"):
+        return None
+    return "\\Q" + origin + p + "\\E(?:[/?#].*)?"
+
+
+def exclude_patterns(origin, exclude, auth, login_paths=(), start="/"):
     """ZAP excludePaths (Java regexes, matched case-insensitively against the whole URL) from typed entries: a path
     excludes itself and what is under it, a word anything after the origin's "/" — never the host (R8). Raises
-    ValueError on an entry outside the grammar."""
+    ValueError on a hub entry outside the grammar; the test user's login paths are the agent's own and never refuse."""
+    start_path = (start or "/").split("#", 1)[0].split("?", 1)[0]
     entries = list(exclude or []) + (list(AUTH_EXCLUDES) if auth else [])
     if len(entries) > MAX_EXCLUDES:
         raise ValueError("too many excluded paths")
     out = []
     for p in entries:
+        if isinstance(p, str) and p.startswith("/"):
+            p = p.rstrip("/")             # final review C1: a trailing "/" would match only itself, not what is under it
         if isinstance(p, str) and EXCLUDE_PATH.fullmatch(p):
             out.append("\\Q" + origin + p + "\\E(?:[/?#].*)?")
         elif isinstance(p, str) and EXCLUDE_WORD.fullmatch(p):
             out.append("\\Q" + origin + "/\\E.*\\Q" + p + "\\E.*")
         else:
             raise ValueError("an excluded path outside the grammar")
+    for lp in login_paths or ():
+        pat = _login_pattern(origin, lp, start_path)
+        if pat:
+            out.append(pat)
     return list(dict.fromkeys(out))
 
 
 METADATA_RULE = 90034      # Cloud Metadata Potentially Exposed: sends other Host headers to the pinned address
 
 
-def build_plan(mode, origin, start, work, ip_proved=True, exclude=(), auth=False):
+def build_plan(mode, origin, start, work, ip_proved=True, exclude=(), auth=False, login_paths=()):
     if mode not in ("passive", "active"):
         raise ValueError("unknown web scan mode")
     active = mode == "active"
@@ -145,7 +165,8 @@ def build_plan(mode, origin, start, work, ip_proved=True, exclude=(), auth=False
                                                   "reportFile": "report.json"}})
     # ZAP adds each context URL to the scope as a pattern (url + ".*"): the origin root, never the start URL (M1)
     env = {"contexts": [{"name": "target", "urls": [origin + "/"], "includePaths": ["\\Q" + origin + "\\E(/.*)?"],
-                         "excludePaths": exclude_patterns(origin, exclude, auth)}],
+                         "excludePaths": exclude_patterns(origin, exclude, auth, login_paths,
+                                                          urllib.parse.urlsplit(start).path or "/")}],
            "parameters": {"failOnError": True, "failOnWarning": False, "progressToStdout": False}}
     return json.dumps({"env": env, "jobs": jobs})
 

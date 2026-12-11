@@ -255,6 +255,32 @@ def _java_re(p):
     return re.compile(out, re.I)
 
 
+def test_a_trailing_slash_still_excludes_what_is_under_it():
+    pat = _java_re(web_scans.exclude_patterns(ORIGIN, ["/account/"], False)[0])          # final review C1
+    assert pat.fullmatch(ORIGIN + "/account/delete") and pat.fullmatch(ORIGIN + "/account")
+    assert not pat.fullmatch(ORIGIN + "/accounting")
+
+
+def test_login_paths_of_any_shape_are_excluded_without_failing_the_run():
+    """final review I1: the login path is the hub's (it may hold a query, %, [ ], a fragment); the agent adds it to the
+    exclusions itself, so it is quoted as it is — never refused — and never the root or the start page."""
+    pats = web_scans.exclude_patterns(ORIGIN, [], True, login_paths=["/login?next=%2F", "/", "/auth/[...nextauth]",
+                                                                   "/x#y", "/start/"], start="/start/")
+    res = [_java_re(p) for p in pats]
+    hit = lambda u: any(r.fullmatch(ORIGIN + u) for r in res)                       # noqa: E731
+    assert hit("/login") and hit("/login?next=%2F") and hit("/auth/[...nextauth]") and hit("/x")
+    assert not hit("/") and not hit("/start/") and not hit("/home")
+
+
+def test_web_main_with_a_login_path_outside_the_grammar(web_env, monkeypatch, capsys):
+    _fake_login(monkeypatch, login_paths=("/login?next=%2F",))
+    monkeypatch.setattr(shim.target_scans, "run_to_deadline", _fake_zap(report_text=_report_for_origin()))
+    with pytest.raises(shim.Done):
+        shim.web_main(_ahdr(), catalog.get("web.passive"))
+    _, end = _end_line(capsys)
+    assert end["status"] == "done", end
+
+
 def test_exclusions_match_what_they_name_and_never_the_site():
     word = _java_re(web_scans.exclude_patterns(ORIGIN, ["qa"], False)[0])
     assert not word.fullmatch(ORIGIN + "/") and not word.fullmatch(ORIGIN + "/home")    # R8: the host is never matched

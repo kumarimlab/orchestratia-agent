@@ -14,7 +14,7 @@ import time
 RUNNER_DIR = "/opt/orchestratia/scanners/runner"
 # What `pack.sync_runner_files` copies into RUNNER_DIR (root-owned; the launcher runs from it).
 RUNNER_FILES = ("shim.py", "masking.py", "parsers.py", "code_agent.py", "catalog.py", "sandbox.py", "launch.py",
-                "netpolicy.py", "target_scans.py", "web_scans.py", "gitleaks.toml", "openssl-nx")
+                "netpolicy.py", "target_scans.py", "web_scans.py", "web_login.py", "gitleaks.toml", "openssl-nx")
 RUNNER_EXECUTABLES = ("openssl-nx",)          # run directly inside the sandbox (testssl's --openssl): 0755
 RUNNER_STAMP = RUNNER_DIR + "/RUNNER_SHA256"     # runner_hash of the copies, written at install
 OUT_OF_DATE = "the scanner runner is out of date — run: sudo orchestratia scanners install"

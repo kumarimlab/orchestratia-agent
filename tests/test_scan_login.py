@@ -487,3 +487,17 @@ def test_login_main_reports_a_failed_login_as_its_result(web_env, monkeypatch, c
         shim.login_main(_lhdr())
     lines, end = _end_line(capsys)
     assert end["status"] == "done" and lines[0]["login"] == {"ok": False, "reason": "check_open", "status": 401}
+
+
+def test_every_sibling_the_runner_copy_imports_ships_in_it():
+    """The installed shim imports its siblings from the root-owned runner copy, which holds only RUNNER_FILES: a module
+    missing there crashes every scan at import (found by the 2D sandbox run's staging)."""
+    import ast
+    here = os.path.dirname(shim.__file__)
+    for mod in ("shim.py", "web_scans.py", "target_scans.py", "web_login.py"):
+        tree = ast.parse(open(os.path.join(here, mod)).read())
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for a in node.names:
+                    if os.path.isfile(os.path.join(here, a.name + ".py")):
+                        assert a.name + ".py" in sandbox.RUNNER_FILES, (mod, a.name)

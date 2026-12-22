@@ -5,6 +5,7 @@ Every path here is fixed (module constants; tests pass their own). The helper is
 `#!<system python3> -IS` line; root copies it only when the agent code it copies from is root's alone."""
 import os
 import stat
+import subprocess
 
 from orchestratia_agent import codetrust, grant_helper
 
@@ -14,6 +15,7 @@ LEGACY_SUDOERS = "/etc/sudoers.d/orchestratia-agent"
 ELEVATED = grant_helper.SUDOERS
 POLICY = grant_helper.POLICY
 PYTHON = "/usr/bin/python3"
+SUDO = "/usr/bin/sudo"
 _SOURCE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "grant_helper.py")
 
 
@@ -106,13 +108,36 @@ def read_policy(policy=POLICY):
     return None
 
 
-def decide_policy(flag, *, policy=POLICY):
-    """The owner's flag (root: secure-install --allow-/--deny-elevated-grants) when given. Without a flag: 'deny'
-    when there is no policy file yet (every server, at the upgrade, including one with a live elevated grant);
-    None when one exists: it is never changed automatically, so an owner's allow never lapses."""
+def root_capable(daemon_user, *, run=subprocess.run, sudo=SUDO):
+    """Can `daemon_user` already become root without a password? Asked of sudo itself, as that user: `sudo -n
+    /bin/sh -c 'exit 0'` succeeds only under a NOPASSWD rule covering a shell (ALL, in practice). Allowing elevated
+    grants then gives that user nothing it doesn't have. Any doubt (a password, no rule, sudo hanging or missing, an
+    odd name) is no."""
+    from orchestratia_agent.provision import ProvisionError, validate_username
+    if daemon_user == "root":
+        return True
+    try:
+        daemon_user = validate_username(daemon_user)
+    except ProvisionError:
+        return False
+    try:
+        res = run([sudo, "-n", "-u", daemon_user, "--", sudo, "-n", "--", "/bin/sh", "-c", "exit 0"],
+                  capture_output=True, text=True, env=dict(grant_helper.CLEAN_ENV), timeout=20, cwd="/")
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return res.returncode == 0
+
+
+def decide_policy(flag, *, policy=POLICY, root_capable=lambda: False):
+    """The owner's flag (root: secure-install --allow-/--deny-elevated-grants) when given. Without a flag, when
+    there is no policy file yet (a fresh install, or an upgrade from <= 0.34): 'allow' where the daemon user can
+    already become root without a password (`root_capable()`, asked only then), else 'deny'. None when a file
+    exists: it is never changed automatically, so an owner's choice never lapses."""
     if flag in ("allow", "deny"):
         return flag
-    return None if os.path.lexists(policy) else "deny"
+    if os.path.lexists(policy):
+        return None
+    return "allow" if root_capable() else "deny"
 
 
 def write_policy(value, *, policy=POLICY, elevated=ELEVATED):

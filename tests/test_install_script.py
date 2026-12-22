@@ -31,6 +31,13 @@ ok("root never runs git inside an existing asset tree", 'git -C "$INSTALL_DIR"' 
 ok("the asset tree is a fresh clone swapped in whole", "/opt/.orchestratia-agent.new-" in inst
    and 'sudo mv "$NEW_TREE" "$INSTALL_DIR"' in inst)
 ok("the installer secures the install", 'secure-install --daemon-user "$RUN_USER"' in inst)
+# 0.39: an install-time opt-in to elevated grants (without it secure-install decides: allow only where the daemon
+# user already has passwordless sudo)
+ok("the installer takes --allow-elevated-grants and passes it to secure-install",
+   'ELEVATED_FLAG="--allow-elevated-grants"' in inst
+   and 'secure-install --daemon-user "$RUN_USER" $ELEVATED_FLAG' in inst, None)
+ok("…an unknown option is refused, and the usage names the flag",
+   "Unknown option" in inst and "<REGISTRATION_TOKEN> [--allow-elevated-grants]" in inst)
 ok("root parts run with umask 022", re.search(r"^umask 022$", inst, re.M) is not None)
 
 # ── fix round 1: root never imports from the caller's cwd ──

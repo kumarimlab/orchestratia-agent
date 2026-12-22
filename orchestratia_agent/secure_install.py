@@ -138,11 +138,14 @@ def grant_setup(daemon_user, ctx):
     allow_cmd = "sudo orchestratia-agent secure-install --allow-elevated-grants"
     warning = f"while elevated grants are allowed, any process running as {daemon_user} can become root"
     had_rule = os.path.lexists(grant_install.ELEVATED)
-    policy = grant_install.decide_policy(ctx.elevated, policy=grant_install.POLICY)
+    policy = grant_install.decide_policy(ctx.elevated, policy=grant_install.POLICY,
+                                         root_capable=lambda: grant_install.root_capable(daemon_user))
     if policy is not None:
         grant_install.write_policy(policy, policy=grant_install.POLICY, elevated=grant_install.ELEVATED)
-        source = {"allow": "--allow-elevated-grants", "deny": "--deny-elevated-grants"}.get(ctx.elevated,
-                                                                                            "new policy")
+        source = {"allow": "--allow-elevated-grants", "deny": "--deny-elevated-grants"}.get(ctx.elevated)
+        if source is None:
+            source = (f"new policy: {daemon_user} already has passwordless sudo" if policy == "allow"
+                      else f"new policy: {daemon_user} has no passwordless sudo")
     else:
         policy = "allow" if grant_install.read_policy(grant_install.POLICY) == "allow" else "deny"
         source = "kept"
@@ -155,6 +158,8 @@ def grant_setup(daemon_user, ctx):
     elif had_rule and not os.path.lexists(grant_install.ELEVATED):
         line += (f". NOTICE: elevated SSH grants are now off on this server (its elevated sudo rule was removed). To "
                  f"allow them run: {allow_cmd} — {warning}")
+    elif source.startswith("new policy"):
+        line += f". To allow elevated SSH grants run: {allow_cmd} — {warning}"
     return line
 
 

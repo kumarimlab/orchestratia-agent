@@ -671,8 +671,12 @@ class Resp:
         pass
 
 
+posted = []
+
+
 class Client:
     async def post(self, *a, **k):
+        posted.append(k.get("json"))
         return Resp()
 
 
@@ -680,11 +684,19 @@ class HSt:
     hub_url, api_key, config, tier_config = "https://h", "k", {}, None
 
 
+from orchestratia_agent import ssh_setup  # noqa: E402
+_orig_allowed = ssh_setup.elevated_allowed
+ssh_setup.elevated_allowed = lambda *a, **k: True
 try:
     asyncio.run(hubmod.send_heartbeat(Client(), HSt()))
 finally:
     hubmod._scanners_capability = _orig_cap
+    ssh_setup.elevated_allowed = _orig_allowed
 ok("M12 heartbeat computes the scanner capability off the event loop thread", seen == [False], seen)
+caps = (posted[-1] or {}).get("capabilities", {}) if posted else {}
+ok("0.39: the heartbeat says whether this box allows elevated grants (Linux)",
+   caps.get("grants") == {"elevated_allowed": True} if sys.platform.startswith("linux") else "grants" not in caps,
+   caps.get("grants"))
 
 print(f"\n{sum(results)}/{len(results)} passed")
 sys.exit(0 if results and all(results) else 1)

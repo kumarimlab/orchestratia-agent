@@ -5,7 +5,7 @@
 # Installs the agent daemon via pip and registers with the hub.
 #
 # Usage:
-#   bash install-linux.sh <REGISTRATION_TOKEN>
+#   bash install-linux.sh <REGISTRATION_TOKEN> [--allow-elevated-grants]
 #
 # What this does:
 #   0. Uninstalls any existing agent (clean slate)
@@ -144,7 +144,10 @@ if [ $# -lt 1 ] || [ -z "${1:-}" ]; then
     echo -e "${RED}${BOLD}Error: Registration token required.${NC}"
     echo ""
     echo "Usage:"
-    echo "  bash install-linux.sh <REGISTRATION_TOKEN>"
+    echo "  bash install-linux.sh <REGISTRATION_TOKEN> [--allow-elevated-grants]"
+    echo ""
+    echo "  --allow-elevated-grants  let elevated (sudo) SSH grants to this server give sudo. Without it they are"
+    echo "                           allowed only when this user already has passwordless sudo."
     echo ""
     echo "Get a token from the Orchestratia dashboard:"
     echo "  Agents → Register Agent → Generate Token"
@@ -153,6 +156,19 @@ if [ $# -lt 1 ] || [ -z "${1:-}" ]; then
 fi
 
 TOKEN="$1"
+ELEVATED_FLAG=""
+for arg in "${@:2}"; do
+    case "$arg" in
+        --allow-elevated-grants) ELEVATED_FLAG="--allow-elevated-grants" ;;
+        *)
+            echo ""
+            echo -e "${RED}${BOLD}Error: Unknown option: $arg${NC}"
+            echo "Usage: bash install-linux.sh <REGISTRATION_TOKEN> [--allow-elevated-grants]"
+            echo ""
+            exit 1
+            ;;
+    esac
+done
 
 if [[ ! "$TOKEN" =~ ^orcreg_ ]]; then
     echo ""
@@ -785,7 +801,10 @@ else
 fi
 
 # Root-owned, read-only for everyone else; refuses (and says why) when anything isn't.
-if sudo "$VENV_DIR/bin/orchestratia-agent" secure-install --daemon-user "$RUN_USER"; then
+# Elevated grants: --allow-elevated-grants, or (no flag, no policy yet) allowed only where $RUN_USER already has
+# passwordless sudo; an existing policy is kept.
+# shellcheck disable=SC2086
+if sudo "$VENV_DIR/bin/orchestratia-agent" secure-install --daemon-user "$RUN_USER" $ELEVATED_FLAG; then
     ok "Agent code is root-owned"
 else
     warn "Could not secure the install — run: sudo orchestratia update"

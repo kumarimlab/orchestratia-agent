@@ -860,6 +860,13 @@ class _TargetCache:
 _target = _TargetCache()
 
 
+def elevated_allowed(policy=None, trusted_uids=(0,)) -> bool:
+    """Does root's policy allow elevated grants here? Read the way the helper reads it (root-owned, writable by
+    nobody else, `elevated=allow`), without sudo; the heartbeat reports it so the hub can say when a box refuses."""
+    from orchestratia_agent import grant_helper
+    return grant_helper._policy_allows(grant_helper.Ctx(policy=policy or POLICY_PATH, trusted_uids=trusted_uids))
+
+
 def _policy_sig():
     try:
         st = os.stat(POLICY_PATH)

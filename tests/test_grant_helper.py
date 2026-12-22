@@ -329,8 +329,9 @@ ok("a stopping step's failure keeps the earlier steps' lines and runs nothing af
 
 # remove_legacy_grant_rules / grant_setup against temp paths (fix round 2: Option A)
 legacy2, pol2, elev2 = (os.path.join(etc, n) for n in ("legacy2", "pol2.conf", "elev2"))
-saved = (gi.POLICY, gi.ELEVATED, gi.LEGACY_SUDOERS, gi.install_grant_helper)
+saved = (gi.POLICY, gi.ELEVATED, gi.LEGACY_SUDOERS, gi.install_grant_helper, gi.root_capable)
 gi.POLICY, gi.ELEVATED, gi.LEGACY_SUDOERS = pol2, elev2, legacy2
+gi.root_capable = lambda user, **kw: False        # svc has no sudo of its own here (0.39: see the block below)
 helper_for = []
 gi.install_grant_helper = lambda user, **kw: helper_for.append(user)
 WARN = "while elevated grants are allowed, any process running as svc can become root"
@@ -356,7 +357,7 @@ try:
     line7 = si.grant_setup("svc", SimpleNamespace(elevated=None))
     pol7_text, elev7 = open(pol2).read(), os.path.exists(elev2)
 finally:
-    gi.POLICY, gi.ELEVATED, gi.LEGACY_SUDOERS, gi.install_grant_helper = saved
+    gi.POLICY, gi.ELEVATED, gi.LEGACY_SUDOERS, gi.install_grant_helper, gi.root_capable = saved
 ok("remove_legacy_grant_rules removes them and says so; nothing to do the second time",
    "removed" in line1 and not os.path.exists(legacy2) and "removed" not in line2, (line1, line2))
 ok("upgrade of a server that used elevated grants: policy deny, the legacy elevated rule removed, the helper installed",
@@ -449,6 +450,92 @@ pack.install_launcher("ubuntu", python="/usr/bin/python3", target=os.path.join(t
 ok("install_launcher doesn't chmod an existing sudoers dir or its parent",
    stat.S_IMODE(os.stat(sd).st_mode) == 0o750 and stat.S_IMODE(os.stat(d).st_mode) == 0o711,
    (oct(os.stat(sd).st_mode), oct(os.stat(d).st_mode)))
+
+
+# ══ 0.39: a new policy starts at allow where the daemon user can already become root without a password ══
+calls = []
+
+
+def fake_run(rc=0, exc=None):
+    def run(argv, **kw):
+        calls.append((argv, kw))
+        if exc:
+            raise exc
+        return SimpleNamespace(returncode=rc, stdout="", stderr="")
+    return run
+
+
+calls.clear()
+ok("root_capable: asks sudo itself, as the daemon user, for a root shell without a password",
+   gi.root_capable("svc", run=fake_run(0)) is True and calls and calls[0][0] == [
+       gi.SUDO, "-n", "-u", "svc", "--", gi.SUDO, "-n", "--", "/bin/sh", "-c", "exit 0"]
+   and calls[0][1].get("env") == gh.CLEAN_ENV and calls[0][1].get("cwd") == "/" and calls[0][1].get("timeout"),
+   calls)
+ok("…a password needed or no rule: not root-capable", gi.root_capable("svc", run=fake_run(1)) is False)
+ok("…sudo hanging or missing: not root-capable",
+   gi.root_capable("svc", run=fake_run(exc=subprocess.TimeoutExpired("sudo", 20))) is False
+   and gi.root_capable("svc", run=fake_run(exc=FileNotFoundError())) is False)
+calls.clear()
+ok("…a root daemon is root already, without asking sudo", gi.root_capable("root", run=fake_run(1)) is True
+   and calls == [])
+ok("…an invalid user name is never passed to sudo", gi.root_capable("-u root", run=fake_run(0)) is False
+   and calls == [])
+
+asked = []
+polx = os.path.join(etc, "polx.conf")      # no policy file yet
+
+
+def capable(v):
+    return lambda: asked.append(1) or v
+
+
+ok("decide_policy: no flag, no file, a root-capable daemon user -> allow",
+   gi.decide_policy(None, policy=polx, root_capable=capable(True)) == "allow")
+ok("…not root-capable -> deny", gi.decide_policy(None, policy=polx, root_capable=capable(False)) == "deny")
+asked.clear()
+open(polx, "w").close()
+ok("…an existing file is still never changed, and sudo isn't asked",
+   gi.decide_policy(None, policy=polx, root_capable=capable(True)) is None and asked == [])
+os.unlink(polx)
+ok("…a flag still wins, without asking sudo",
+   gi.decide_policy("deny", policy=polx, root_capable=capable(True)) == "deny" and asked == [])
+
+pol8, elev8 = os.path.join(etc, "pol8.conf"), os.path.join(etc, "elev8")
+saved = (gi.POLICY, gi.ELEVATED, gi.install_grant_helper, gi.root_capable)
+gi.POLICY, gi.ELEVATED = pol8, elev8
+gi.install_grant_helper = lambda user, **kw: None
+try:
+    gi.root_capable = lambda user, **kw: user == "svc"
+    line8 = si.grant_setup("svc", SimpleNamespace(elevated=None))
+    pol8_v = gi.read_policy(pol8)
+    os.unlink(pol8)
+    gi.root_capable = lambda user, **kw: False
+    line9 = si.grant_setup("svc", SimpleNamespace(elevated=None))
+    pol9_v = gi.read_policy(pol8)
+finally:
+    gi.POLICY, gi.ELEVATED, gi.install_grant_helper, gi.root_capable = saved
+ok("fresh install, svc has passwordless sudo: allow, saying why, with the warning",
+   pol8_v == "allow" and "elevated grants: allow" in line8 and "passwordless sudo" in line8 and WARN in line8, line8)
+ok("fresh install, svc has no sudo: deny, with the command to allow and what allowing means",
+   pol9_v == "deny" and "elevated grants: deny" in line9 and HOWTO in line9 and WARN in line9, line9)
+
+# the daemon reads the policy itself (root-owned, world-readable: no sudo), the same way the helper does
+from orchestratia_agent import ssh_setup  # noqa: E402
+me = (os.getuid(),)
+pol10 = os.path.join(etc, "pol10.conf")
+ok("elevated_allowed: no policy file -> False", ssh_setup.elevated_allowed(pol10, trusted_uids=me) is False)
+with open(pol10, "w") as fh:
+    fh.write(gh.policy_text("allow"))
+os.chmod(pol10, 0o644)
+ok("…allow, owned by a trusted uid -> True", ssh_setup.elevated_allowed(pol10, trusted_uids=me) is True)
+ok("…the same file owned by an untrusted uid -> False", ssh_setup.elevated_allowed(pol10, trusted_uids=(0,)) is False
+   or os.getuid() == 0)
+os.chmod(pol10, 0o664)
+ok("…group-writable -> False", ssh_setup.elevated_allowed(pol10, trusted_uids=me) is False)
+with open(pol10, "w") as fh:
+    fh.write(gh.policy_text("deny"))
+os.chmod(pol10, 0o644)
+ok("…deny -> False", ssh_setup.elevated_allowed(pol10, trusted_uids=me) is False)
 
 print(f"\n{sum(results)}/{len(results)} passed")
 sys.exit(0 if results and all(results) else 1)

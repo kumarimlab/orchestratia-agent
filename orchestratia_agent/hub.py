@@ -103,6 +103,15 @@ def _scanners_capability():
         return {"scans": [], "sandbox": {"ok": False, "reason": "scanner pack unavailable"}}
 
 
+def _grants_capability() -> dict:
+    """Linux: whether root's policy here allows elevated access grants (a file read, no sudo), so the hub can say
+    when an elevated grant to this box gets no sudo. Elsewhere elevated grants don't go through that policy."""
+    from orchestratia_agent import ssh_setup
+    if not ssh_setup.HELPER_PLATFORM:
+        return {}
+    return {"grants": {"elevated_allowed": ssh_setup.elevated_allowed()}}
+
+
 _SCAN_RUNNER = None
 
 
@@ -224,7 +233,7 @@ async def register_with_hub(
             "mac_address": get_mac_address(),
             "capabilities": privilege.merge_capabilities(
                 state.config.get("capabilities"), _tier_config(state), _editor_capability()
-            ) | {"scanners": scanners},
+            ) | {"scanners": scanners} | _grants_capability(),
         }
 
         resp = await client.post(
@@ -277,7 +286,7 @@ async def send_heartbeat(client: httpx.AsyncClient, state: DaemonState) -> bool:
                 # the next heartbeat rather than needing a re-registration.
                 "capabilities": privilege.merge_capabilities(
                     state.config.get("capabilities"), _tier_config(state), _editor_capability()
-                ) | {"scanners": scanners},
+                ) | {"scanners": scanners} | _grants_capability(),
             },
             headers={"X-API-Key": state.api_key},
         )
